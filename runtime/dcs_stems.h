@@ -27,21 +27,36 @@ enum class StemRole : uint8_t {
 
 // Which DCS sound indices are music / narrator / character voice for the banks that are loaded now. Published by
 // stems_poll() from guest RAM once per PCM block; read by the shadows' filters while the host writes commands.
+// Double-buffered so a publish while armed never exposes a torn half-old/half-new bitset to ShadowWorker threads.
 struct DcsStemRoutes {
-    std::atomic<bool> armed{false};   // classification is valid (sound index readable, no bank load in progress)
-    std::array<std::atomic<uint64_t>, 64> music{}, narrator{}, character{};
-    static bool bit(const std::array<std::atomic<uint64_t>, 64> &a, unsigned index) {
-        return index < 4096 && ((a[index >> 6].load(std::memory_order_relaxed) >> (index & 63)) & 1u);
-    }
-    bool is_music(unsigned i) const { return bit(music, i); }
-    bool is_narrator(unsigned i) const { return bit(narrator, i); }
-    bool is_voice(unsigned i) const { return bit(narrator, i) || bit(character, i); }
-    void publish(const std::array<uint64_t, 64> &m, const std::array<uint64_t, 64> &n, const std::array<uint64_t, 64> &c) {
-        for (size_t i = 0; i < 64; ++i) {
-            music[i].store(m[i], std::memory_order_relaxed);
-            narrator[i].store(n[i], std::memory_order_relaxed);
-            character[i].store(c[i], std::memory_order_relaxed);
+    struct RouteBank {
+        std::array<std::atomic<uint64_t>, 64> music{}, narrator{}, character{};
+        static bool bit(const std::array<std::atomic<uint64_t>, 64> &a, unsigned index) {
+            return index < 4096 && ((a[index >> 6].load(std::memory_order_relaxed) >> (index & 63)) & 1u);
         }
+        bool is_music(unsigned i) const { return bit(music, i); }
+        bool is_narrator(unsigned i) const { return bit(narrator, i); }
+        bool is_voice(unsigned i) const { return bit(narrator, i) || bit(character, i); }
+    };
+    std::atomic<bool> armed{false};   // classification is valid (sound index readable, no bank load in progress)
+    RouteBank banks_[2]{};
+    std::atomic<uint32_t> active_{0};
+
+    const RouteBank &current() const {
+        return banks_[active_.load(std::memory_order_acquire) & 1u];
+    }
+    bool is_music(unsigned i) const { return current().is_music(i); }
+    bool is_narrator(unsigned i) const { return current().is_narrator(i); }
+    bool is_voice(unsigned i) const { return current().is_voice(i); }
+    void publish(const std::array<uint64_t, 64> &m, const std::array<uint64_t, 64> &n, const std::array<uint64_t, 64> &c) {
+        const uint32_t next = (active_.load(std::memory_order_relaxed) + 1u) & 1u;
+        auto &bank = banks_[next];
+        for (size_t i = 0; i < 64; ++i) {
+            bank.music[i].store(m[i], std::memory_order_relaxed);
+            bank.narrator[i].store(n[i], std::memory_order_relaxed);
+            bank.character[i].store(c[i], std::memory_order_relaxed);
+        }
+        active_.store(next, std::memory_order_release);
     }
 };
 inline DcsStemRoutes dcs_stem_routes;
@@ -70,6 +85,18 @@ constexpr uint16_t kMuteVolume = kDcsMuteVolume;
 class DcsStemFilter {
 public:
     explicit DcsStemFilter(StemRole role = StemRole::Identity) : role_(role) {}
+    // The primary board's own follower: rewrites, logs and counts nothing. It only knows, at any moment, which class of
+    // sound holds each voice and where in a command the host is, for a shadow that starts later (adopt).
+    static DcsStemFilter tracker() { DcsStemFilter f(StemRole::Identity); f.tracker_ = true; return f; }
+    // Continue from the tracker's framing, unanswered plays and voice owners; the role stays.
+    void adopt(const DcsStemFilter &tracker) {
+        const StemRole role = role_;
+        *this = tracker;
+        role_ = role; tracker_ = false;
+    }
+    bool mid_command() const { return active_ && remaining_ != 0; }
+    // Voices (0..6) that hold a sound this role does not want.
+    unsigned unwanted_voices() const { return ~wanted_mask() & 0x7Fu; }
     StemRole role() const { return role_; }
     void reset() { active_ = false; pending_.clear_all(); owner_.fill(VoiceOwner::Unknown); }
     // One word written to the DCS data port. active: no board transfer in progress.
@@ -106,6 +133,7 @@ private:
     VoiceOwner class_of_index(unsigned index) const;
     bool allows_index(unsigned index) const;
     StemRole role_;
+    bool tracker_ = false;
     bool active_ = false, synced_ = false;
     unsigned remaining_ = 0, argument_ = 0;
     uint16_t command_ = 0;

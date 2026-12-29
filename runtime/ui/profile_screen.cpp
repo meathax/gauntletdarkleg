@@ -321,6 +321,10 @@ bool ProfileScreen::process_event(const SDL_Event &event) {
         }
         return true;
     }
+    case SDL_EVENT_GAMEPAD_REMOVED:
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+        stick_held_[0] = stick_held_[1] = false;
+        return false;
     case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
         const bool vertical = event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY, horizontal = event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX;
         if (!vertical && !horizontal) return true;

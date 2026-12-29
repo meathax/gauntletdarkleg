@@ -79,31 +79,50 @@ inline DrawDistanceStats& draw_distance_stats() { static thread_local DrawDistan
 // LOD distances scaled, and the LOD of the objects the game drew upgraded by the same rule. Objects the game culled and the
 // port does not keep are removed. Returns the number of culled objects kept.
 inline uint32_t select_draw_distance(const gdl::scene::GuestRam& s, gdl::scene::SceneFrame& f, float aspect, float margin, bool full_height,
-                                     int mode, const gdl::scene::Mat34* eye = nullptr) {
+                                     int mode, const gdl::scene::Mat34* eye = nullptr, float eye_fov_deg = 0.0f) {
     using namespace gdl::scene;
     DrawDistanceStats& st = draw_distance_stats();
     st = DrawDistanceStats{};
     const DrawDistanceParams p = draw_distance_params(mode);
     margin = std::max(margin, p.min_margin);
     const ViewState& v = f.view;
-    const float game_w = 512.0f * std::max(aspect, 4.0f / 3.0f) / (4.0f / 3.0f);
-    const float extra = (game_w - 512.0f) * 0.5f;
-    const float horizontal = v.xscale > 0 ? game_w * 0.5f / v.xscale : v.tan_h;
     struct Plane {
-        float tangent, cosine;
-        bool contains(float axis, float z, float radius) const { return (axis + z * tangent) * cosine > -radius; }
+        float cosine, sine;
+        bool contains(float axis, float z, float radius) const { return axis * cosine + z * sine > -radius; }
     };
     const auto plane = [margin](float tangent) {
         tangent *= margin;
-        return Plane{tangent, 1.0f / std::sqrt(1.0f + tangent * tangent)};
+        const float c = 1.0f / std::sqrt(1.0f + tangent * tangent);
+        return Plane{c, tangent * c};
     };
-    const auto bound = [](float original, float pixels, float scale) { return scale > 0.0f ? std::max(original, pixels / scale) : original; };
-    const Plane left = plane(bound(horizontal, v.xcenter + extra - std::max(0.0f, v.clip_xmin), v.xscale));
-    const Plane right = plane(bound(horizontal, std::min(512.0f, v.clip_xmax) + extra - v.xcenter, v.xscale));
-    const float bottom_y = full_height && extra > 0.0f ? 0.0f : std::max(0.0f, v.clip_ymin);
-    const Plane bottom = plane(bound(v.tan_v, v.ycenter - bottom_y, v.yscale));
-    const Plane top = plane(bound(v.tan_v, std::min(384.0f, v.clip_ymax) - v.ycenter, v.yscale));
-    const float near_z = v.near_z;
+    const auto angle_plane = [](float half_angle_rad) {
+        if (half_angle_rad >= 1.5707963f) return Plane{0.0f, 1.0f};
+        return Plane{std::cos(half_angle_rad), std::sin(half_angle_rad)};
+    };
+    Plane left{}, right{}, bottom{}, top{};
+    float near_z = v.near_z;
+    if (eye && eye_fov_deg > 0.0f) {
+        // First-person eye: build the frustum directly from the 16:9 horizontal FOV setting and display aspect,
+        // with an angular turn margin so quick right-stick turns never pop objects at screen edges.
+        constexpr float kTurnMarginRad = 36.0f * 0.0174532925f;
+        const float safe_aspect = std::max(aspect, 4.0f / 3.0f);
+        const float tan_16_9 = std::tan(std::clamp(eye_fov_deg, 40.0f, 150.0f) * 0.00872664626f);
+        const float tan_v = (9.0f / 16.0f) * tan_16_9;
+        const float tan_h = tan_v * safe_aspect;
+        left = right = angle_plane(std::max(std::atan(tan_h * p.min_margin), std::atan(tan_h) + kTurnMarginRad));
+        bottom = top = angle_plane(std::max(std::atan(tan_v * p.min_margin), std::atan(tan_v) + kTurnMarginRad));
+        near_z = 0.035f;
+    } else {
+        const float game_w = 512.0f * std::max(aspect, 4.0f / 3.0f) / (4.0f / 3.0f);
+        const float extra = (game_w - 512.0f) * 0.5f;
+        const float horizontal = v.xscale > 0 ? game_w * 0.5f / v.xscale : v.tan_h;
+        const auto bound = [](float original, float pixels, float scale) { return scale > 0.0f ? std::max(original, pixels / scale) : original; };
+        left = plane(bound(horizontal, v.xcenter + extra - std::max(0.0f, v.clip_xmin), v.xscale));
+        right = plane(bound(horizontal, std::min(512.0f, v.clip_xmax) + extra - v.xcenter, v.xscale));
+        const float bottom_y = full_height && extra > 0.0f ? 0.0f : std::max(0.0f, v.clip_ymin);
+        bottom = plane(bound(v.tan_v, v.ycenter - bottom_y, v.yscale));
+        top = plane(bound(v.tan_v, std::min(384.0f, v.clip_ymax) - v.ycenter, v.yscale));
+    }
     const float dist_mul2 = p.distance_scale * p.distance_scale, lod_mul2 = p.lod_scale * p.lod_scale;
     // LOD choice (MBDrawObjectNode 0x800A18DC) with the switch distances scaled; returns -1 for an implausible record
     const auto pick_lod = [&](uint32_t od, float d2) -> int {

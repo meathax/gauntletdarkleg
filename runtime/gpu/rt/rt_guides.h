@@ -18,6 +18,7 @@ struct ID3D12Resource;
 namespace gdl::rt {
 
 struct RrGuides {
+    const void* owner = nullptr;              // publishing SceneRenderer (clear(owner) only clears its own guides)
     ID3D12Resource* normals = nullptr;        // R16G16B16A16_FLOAT: world-space shading normal xyz, roughness in w (1)
     ID3D12Resource* diffuse_albedo = nullptr; // R8G8B8A8_UNORM: base texel colour (before the light map)
     ID3D12Resource* specular_albedo = nullptr;// R8G8B8A8_UNORM: 0 (the game has no specular materials)
@@ -42,10 +43,20 @@ inline void publish(const RrGuides& g) {
     detail::g_guides = g;
     detail::g_guides.serial = s;
 }
+inline void clear(const void* owner = nullptr) {
+    std::lock_guard<std::mutex> lock(detail::g_mutex);
+    if (owner && detail::g_guides.owner != owner) return;
+    detail::g_guides.owner = nullptr;
+    detail::g_guides.normals = nullptr;
+    detail::g_guides.diffuse_albedo = nullptr;
+    detail::g_guides.specular_albedo = nullptr;
+    detail::g_guides.width = 0;
+    detail::g_guides.height = 0;
+}
 // True when guides newer than last_serial exist; updates last_serial.
 inline bool take(RrGuides& out, uint64_t& last_serial) {
     std::lock_guard<std::mutex> lock(detail::g_mutex);
-    if (detail::g_guides.serial == 0 || detail::g_guides.serial == last_serial) return false;
+    if (detail::g_guides.serial == 0 || detail::g_guides.serial == last_serial || !detail::g_guides.normals) return false;
     out = detail::g_guides;
     last_serial = out.serial;
     return true;

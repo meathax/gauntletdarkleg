@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iostream>
 #include <string_view>
+#include <thread>
 
 namespace gdl {
 // Each checkpoint belongs to one local installation and its exact starting saves.
@@ -153,9 +154,22 @@ public:
                 if(ec||!std::filesystem::create_directory(staging))continue;
             }
             const auto candidate=staging/"checkpoint";
+            const auto replace_cache=[](const std::filesystem::path& from,const std::filesystem::path& to){
+                std::error_code ec;
+                for(int attempt=0;;++attempt) {
+                    std::filesystem::rename(from,to,ec);
+                    if(!ec)return;
+#ifdef _WIN32
+                    const int v=ec.value();
+                    const bool transient=v==5||v==32||v==33; // ACCESS_DENIED / SHARING_VIOLATION / LOCK_VIOLATION
+                    if(transient&&attempt<40){std::this_thread::sleep_for(std::chrono::milliseconds(50));continue;}
+#endif
+                    throw std::filesystem::filesystem_error("cannot replace castle cache",from,to,ec);
+                }
+            };
             try {
                 write_file_atomically(utf8(candidate),bytes);
-                std::filesystem::rename(candidate,file);
+                replace_cache(candidate,file);
             } catch(...) {
                 std::error_code ec;std::filesystem::remove(candidate,ec);std::filesystem::remove(staging,ec);throw;
             }
@@ -165,7 +179,7 @@ public:
                 try {
                     const auto tag=build+digest;
                     write_file_atomically(utf8(candidate),std::vector<uint8_t>(tag.begin(),tag.end()));
-                    std::filesystem::rename(candidate,build_record());
+                    replace_cache(candidate,build_record());
                 } catch(...) {std::error_code ec;std::filesystem::remove(candidate,ec);}
             }
             std::error_code ec;std::filesystem::remove(staging,ec);

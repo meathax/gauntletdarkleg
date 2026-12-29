@@ -3,12 +3,14 @@
 // screenshots and achievements have their own lifetimes.
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace gdl::save_backups {
@@ -94,19 +96,43 @@ inline fs::path copy(const fs::path &root,bool wipe,std::time_t now=std::time(nu
 // the complete set. On error put the already moved files back before stopping.
 inline fs::path reset(const fs::path &root,std::time_t now=std::time(nullptr)){
     const auto sources=present(root);
+    if(sources.empty()){
+        std::error_code ec;
+        fs::remove(root/"reset_on_next_start",ec);
+        return {};
+    }
     const auto dir=reserve(root,"backup-",now);
+    auto move_entry=[](const fs::path &from,const fs::path &to,std::error_code &ec){
+        for(int attempt=0;;++attempt){
+            fs::rename(from,to,ec);
+            if(!ec)return;
+#ifdef _WIN32
+            const int v=ec.value();
+            const bool transient=v==5||v==32||v==33; // ACCESS_DENIED / SHARING_VIOLATION / LOCK_VIOLATION
+            if(transient&&attempt<40){std::this_thread::sleep_for(std::chrono::milliseconds(50));continue;}
+#endif
+            return;
+        }
+    };
     size_t moved=0;
     try{
         for(const auto name:sources){
-            fs::rename(root/name,dir/name);
+            std::error_code ec;
+            move_entry(root/name,dir/name,ec);
+            if(ec)throw fs::filesystem_error("Cannot move save file for reset",root/name,dir/name,ec);
             ++moved;
         }
-        fs::remove(root/"reset_on_next_start");
+        std::error_code ec;
+        fs::remove(root/"reset_on_next_start",ec);
+        if(ec)throw fs::filesystem_error("Cannot remove reset marker",root/"reset_on_next_start",ec);
     }catch(...){
         while(moved){
             const auto name=sources[--moved];
-            fs::rename(dir/name,root/name);
+            std::error_code ec;
+            move_entry(dir/name,root/name,ec);
         }
+        std::error_code rm_ec;
+        fs::remove(dir,rm_ec);
         throw;
     }
     return dir;

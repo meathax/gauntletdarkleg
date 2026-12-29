@@ -3,6 +3,7 @@
 // share it: a renderer rebuilt for changed options, or a player who comes back, does not read it again. Everything here may
 // run on any thread; a finished pack never changes.
 #include "hero_dress.h"
+#include "viewmodel.h"
 
 #include <algorithm>
 #include <array>

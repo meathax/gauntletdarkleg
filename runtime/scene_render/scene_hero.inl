@@ -10,7 +10,22 @@
         static constexpr unsigned joint[]={17,25,1,26,33,30,30,29,17,25,26,26,31,30,29,31};
         return cls==3&&colour==3?20:joint[cls];
     }
+    // The higher outfits of some heroes have more or fewer strips of cloth than the first one, and every joint behind them has
+    // another number than the packs know (hero_joints.h). Strips the packs do not know get numbers no body has.
+    struct HeroJoints { uint32_t model=~0u; const std::array<uint8_t,40>* known=nullptr; };
+    std::array<HeroJoints,4> hero_joints{};
+    void hero_joints_set(unsigned slot,uint32_t model,unsigned cls,unsigned colour,char level){
+        for(auto& s:hero_joints)if(s.model==model)s={};
+        for(const auto& t:hero::joint_tables)
+            if(t.cls==cls&&t.colour==colour&&(t.levels>>(level-'0')&1))hero_joints[slot]={model,&t.joint};
+    }
+    uint32_t hero_part(uint32_t obj_id)const{
+        const uint32_t part=obj_id&65535u;
+        for(const auto& s:hero_joints)if(s.known&&s.model==(obj_id>>16))return part<s.known->size()?(*s.known)[part]:part;
+        return part;
+    }
 #include "scene_hero_dress.inl"
+#include "scene_viewmodel.inl"
     // What a loading thread makes of one pack for this renderer.
     struct HeroStage {
         std::shared_ptr<const hero::Pack> pack;
@@ -18,6 +33,7 @@
         Com<ID3D12Resource> model;          // upload buffer: CarryFixed of every vertex, then the sorted indices
         std::array<unsigned,4> body_sizes{};
         std::shared_ptr<DressStage> dress;
+        std::shared_ptr<ViewStage> view;
     };
     struct HeroAsset {
         std::shared_ptr<const hero::Pack> pack;
@@ -34,6 +50,7 @@
         Com<ID3D12Resource> model;
         std::array<Tex,3> maps;
         std::shared_ptr<DressStage> dress;              // null: the look of the pack
+        std::shared_ptr<ViewStage> view;                // null: a first-person camera shows the arms of the body
         float glow=0;
         unsigned focus_bone=0;
         std::array<unsigned,2> focus{};
@@ -83,6 +100,11 @@
             bool spell=false;
             unsigned colour=~0u;
             hero::ensemble::Rig shown{},delta[2]{};
+            hero::ensemble::Rig cleared{};
+            float clear_lift=0.f,clear_baseY=0.f;
+            uint64_t clear_arm_mask=~0ull;
+            const DressStage* clear_owner=nullptr;
+            bool has_cleared=false;
         } carry;
         uint64_t asked=0;                   // the joints the last solve was asked with (present of its capture)
         bool ease=false;                    // nothing is shown yet: the first solve may run in the background
@@ -149,6 +171,7 @@
     Com<ID3D12Resource> hero_constants;
     uint8_t* hero_constants_p=nullptr;
     bool hero_history=false;                // hero_begin
+    gdl::spfx::SpfxFrameMap hero_root_cache; // per-frame node -> player slot (1..4) or miss (5) memo for hero_begin
     uint64_t hero_picture=1;                // displayed pictures; the panes of a split screen share one
     uint64_t hero_flushes=1;                // hero_forget calls, for HeroAsset::used
     uint64_t hero_serial=kFrameContexts;    // rendered frames; a buffer used kFrameContexts of them ago is idle (render() waited)
@@ -159,7 +182,9 @@
         h.asked=0;
         h.root=0;h.ready=false;h.present=0;h.focus_time=h.hit_time=h.cast_time=-1;h.last_action=-1;
         h.skin.motion.time=-1;h.fabric.reset();h.carry={};
-        hero_gpu[&h-heroes.data()].picture=0;
+        const size_t slot=&h-heroes.data();
+        hero_gpu[slot].picture=0;
+        dress_gpu[slot].shadow_valid=false;
     }
     // Forget every solve of h, the one in flight too.
     void hero_drop_solves(HeroInstance& h){
@@ -172,11 +197,13 @@
         // flush_caches has waited for all contexts before retiring these.
         for(auto& g:hero_gpu)g=HeroGpu{};
         hero_dress_forget();
+        hero_view_forget();
         ++hero_flushes;
         for(auto& a:wardrobe){
             a.installed=false;
             for(auto& t:a.maps)t=Tex{};
             if(a.dress){a.dress->table=0;a.dress->own={};}
+            if(a.view)a.view->installed=a.view->broken=false;
             // The picture and vertices of a model stay in memory for the next level. Two levels without its hero: let go.
             if(a.tried&&a.used+2<=hero_flushes&&
                (!a.loading.valid()||a.loading.wait_for(std::chrono::seconds(0))!=std::future_status::timeout))a=HeroAsset{};
@@ -226,7 +253,8 @@
             out.maps[i]=prepare(src.rgba.data(),src.w,src.h,0);
         }
         out.model=hero_model_upload(a,colour,out.body_sizes);
-        out.dress=hero_dress_stage(path,a);
+        out.dress=hero_dress_stage(path,a,cls);
+        out.view=hero_view_stage(path,cls,colour,out.dress.get());
         return out;
     }
     // The asset of a class and colour, its loading started. Render thread (and the constructor).
@@ -257,7 +285,7 @@
                     a.held=p.held;a.glow=p.glow;a.focus_bone=p.focus_bone;a.focus=p.focus;a.has_focus=p.has_focus;
                     a.book=p.book;a.fuse=p.fuse;
                     a.body_sizes=stage.body_sizes;a.prepared=std::move(stage.maps);a.model=std::move(stage.model);
-                    a.pack=std::move(stage.pack);a.dress=std::move(stage.dress);
+                    a.pack=std::move(stage.pack);a.dress=std::move(stage.dress);a.view=std::move(stage.view);
                     a.failures=0;
                 }else{
                     std::error_code ec;
@@ -309,7 +337,7 @@
             }else{
                 const auto& pt=a.outfit->vertices[i];
                 const auto& s=a.outfit->skin[i];
-                v.bone[0]=s.bone;v.bone[1]=s.second;
+                v.bone[0]=s.bone;v.bone[1]=uint8_t(pt.second); // rigid CPU skin records reuse this byte for run length
                 w[1]=s.kind&&s.blend>0?s.blend:0.f;
                 v.uv[0]=pt.u;v.uv[1]=pt.v;v.uv2[0]=pt.colour.x;v.uv2[1]=pt.colour.y;
                 // Four units per surface type leave room for highlights in the blue tint.
@@ -411,7 +439,7 @@
         if(!drawn||drawn==a.body_mask())return;
         uint64_t have=mask;
         for(const auto& part:f.hero_rig){
-            const unsigned j=part.obj_id&65535u;
+            const unsigned j=hero_part(part.obj_id);
             if(part.slot!=slot||(part.obj_id>>16)!=model||j>=hero::ensemble::joints||!(a.body_mask()&(1ull<<j))||(have&(1ull<<j)))continue;
             const auto m=hero::compose(part.world,a.warrior?a.warrior->inverse[j]:a.outfit->inverse[j]);
             if(!std::all_of(m.begin(),m.end(),[](float x){return std::isfinite(x);}))continue;
@@ -443,11 +471,21 @@
         for(auto& h:heroes)h.ready=h.drawn=h.pending=false;
         const bool wait=hero_async_mode()!=1;   // repeatable pictures: a pack is there in the first one
         if(!tsrc||opt.exact565||!opt.three_d||!opt.character_models)return;
+        hero_stage_begin();
+        struct SlotScan {
+            bool active=false,known=false,loading=false,done=false,spell_seen=false;
+            uint32_t address=0,root=0,cls=0,model=~0u,spell_want=0;
+            uint64_t mask=0,joints=0,swallowed=0;
+            hero::ensemble::Rig before{};
+            HeroAsset* asset=nullptr;
+        } scan[4];
+        bool any_active=false;
+        hero_root_cache.clear();
         for(unsigned slot=0;slot<4;++slot){
             auto& h=heroes[slot];
             h.arm_mask=0;
             if(bestiary_bodies[slot])continue;
-            uint32_t address=kCharPlayerBase+slot*kCharPlayerSize;
+            const uint32_t address=kCharPlayerBase+slot*kCharPlayerSize;
             const uint32_t playing=ram.u32(address+0xc8),root=ram.u32(address+12),cls=ram.u32(address+8);
             // Any player with a body: the dying and the dead too. On the character select screen only chosen heroes matter,
             // so that their packs are ready when the level starts.
@@ -456,69 +494,102 @@
             if(!root||cls>=std::size(hero_codes)||!playing||playing>11||(selecting&&f.state.game_state==0x400Au)){
                 hero_reset(h);h.ease=false;h.pending_since={};continue;
             }
-            uint32_t model=~0u;
-            uint64_t mask=0,joints=0,swallowed=0;
-            const bool known=h.root==root&&h.cls==cls&&h.asset;
-            const hero::ensemble::Rig before=h.pose;
-            HeroAsset* asset=nullptr;
-            bool loading=false;
-            // The frame's displayed bones win. Complete a rig that crosses the
-            // camera edge from its captured world poses, including hidden hands.
+            SlotScan& s=scan[slot];
+            s.active=true;s.address=address;s.root=root;s.cls=cls;
+            s.known=h.root==root&&h.cls==cls&&h.asset;
+            s.before=h.pose;
+            if(cls==2||cls==10)s.spell_want=ram.u32(address+0x630);
+            hero_root_cache.emplace(root,static_cast<uint16_t>(slot+1u));
+            any_active=true;
+        }
+        if(any_active){
+            // Single pass over f.objects + f.water_world for all 4 heroes using node->slot parent memoization.
             const auto hidden=f.water_world.get();
             const size_t count=f.objects.size()+(hidden?hidden->size():0);
             for(size_t i=0;i<count;++i){
                 const bool offscreen=i>=f.objects.size();
                 const auto& o=offscreen?(*hidden)[i-f.objects.size()]:f.objects[i];
+                if(!offscreen){
+                    for(unsigned slot=0;slot<4;++slot)
+                        if(scan[slot].spell_want&&o.node==scan[slot].spell_want)scan[slot].spell_seen=true;
+                }
                 if(offscreen&&mirror_visible.count(o.node))continue;
-                const uint32_t part=o.obj_id&65535u;
-                if(part>=h.nodes.size()||!o.lodrec||o.limb_piece||(offscreen&&(mask&(1ull<<part))))continue;
-                if(model!=~0u&&model!=(o.obj_id>>16))continue;
+                if(!o.lodrec||o.limb_piece||!o.parent||(o.obj_id&65535u)>=hero::ensemble::joints)continue;
+                uint32_t visited[24];
+                unsigned nvis=0;
+                uint16_t tag=5u;
                 uint32_t parent=o.parent;
-                for(unsigned depth=0;parent&&parent!=root&&depth<24&&ram.ok(parent,0x1c);++depth)
+                for(unsigned depth=0;parent&&depth<24;++depth){
+                    if(const uint16_t hit=hero_root_cache.find(parent);hit!=gdl::spfx::SpfxFrameMap::kNone){
+                        tag=hit;break;
+                    }
+                    visited[nvis++]=parent;
+                    if(!ram.ok(parent,0x1c))break;
                     parent=ram.u32(parent+0x18);
-                if(parent!=root)continue;
-                if(model==~0u){
+                }
+                if(parent&&tag==5u)if(const uint16_t hit=hero_root_cache.find(parent);hit!=gdl::spfx::SpfxFrameMap::kNone)tag=hit;
+                for(unsigned vi=0;vi<nvis;++vi)hero_root_cache.emplace(visited[vi],tag);
+                if(tag<1u||tag>4u)continue;
+                const unsigned slot=tag-1u;
+                SlotScan& s=scan[slot];
+                if(s.done)continue;
+                auto& h=heroes[slot];
+                uint32_t part=hero_part(o.obj_id);
+                if(part>=h.nodes.size()||(offscreen&&(s.mask&(1ull<<part))))continue;
+                if(s.model!=~0u&&s.model!=(o.obj_id>>16))continue;
+                if(s.model==~0u){
                     auto dir=tsrc->model_dir(ram,o.obj_id>>16);
                     // While the game swaps its model files the name can be missing for a moment.
-                    if(dir.empty()&&known&&h.model==(o.obj_id>>16)&&(h.asset->body_mask()>>part&1)){
-                        asset=h.asset;model=h.model;
+                    if(dir.empty()&&s.known&&h.model==(o.obj_id>>16)&&(h.asset->body_mask()>>part&1)){
+                        s.asset=h.asset;s.model=h.model;
                     }else{
-                    // Base classes have level suffixes. Alter egos are colour-only.
-                    // Keep secret costume directories on the stock path.
-                    if(dir.size()!=(cls<8?18u:16u)||dir.compare(0,9,"/players/")||
-                       dir.compare(9,3,hero_codes[cls])||dir[12]!='/')continue;
-                    if(cls<8&&(dir[17]!='0'||dir[16]<'0'||dir[16]>'9'))continue;
-                    unsigned col=0;
-                    while(col<4&&dir.compare(13,3,hero_colours[col]))++col;
-                    if(col==4)continue;
-                    asset=hero_load(cls,col,wait,loading);
-                    if(!asset&&!loading)break;
-                    h.colour=col;
-                    model=o.obj_id>>16;
+                        // Base classes have level suffixes. Alter egos are colour-only.
+                        // Keep secret costume directories on the stock path.
+                        if(dir.size()!=(s.cls<8?18u:16u)||dir.compare(0,9,"/players/")||
+                           dir.compare(9,3,hero_codes[s.cls])||dir[12]!='/')continue;
+                        if(s.cls<8&&(dir[17]!='0'||dir[16]<'0'||dir[16]>'9'))continue;
+                        unsigned col=0;
+                        while(col<4&&dir.compare(13,3,hero_colours[col]))++col;
+                        if(col==4)continue;
+                        if(s.cls<8)hero_joints_set(slot,o.obj_id>>16,s.cls,col,dir[16]);
+                        part=hero_part(o.obj_id);
+                        s.asset=hero_load(s.cls,col,wait,s.loading);
+                        if(!s.asset&&!s.loading){s.done=true;continue;}
+                        h.colour=col;
+                        s.model=o.obj_id>>16;
                     }
                 }
-                if(!asset){h.nodes[part]=o.node;joints|=1ull<<part;continue;}
-                if(!(asset->mask()&(1ull<<part))){
-                    if(!offscreen&&asset->dress&&asset->dress->data.own){h.nodes[part]=o.node;swallowed|=1ull<<part;}
+                if(!s.asset){h.nodes[part]=o.node;s.joints|=1ull<<part;continue;}
+                if(!(s.asset->mask()&(1ull<<part))){
+                    if(!offscreen&&s.asset->dress&&s.asset->dress->data.own){h.nodes[part]=o.node;s.swallowed|=1ull<<part;}
                     continue;
                 }
-                const auto& bind=asset->warrior?asset->warrior->inverse[part]:asset->outfit->inverse[part];
+                const auto& bind=s.asset->warrior?s.asset->warrior->inverse[part]:s.asset->outfit->inverse[part];
                 const auto m=hero::compose(o.world,bind);
                 if(!std::all_of(m.begin(),m.end(),[](float x){return std::isfinite(x);}))continue;
-                h.nodes[part]=o.node;mask|=1ull<<part;
+                h.nodes[part]=o.node;s.mask|=1ull<<part;
                 h.pose[part]=m;
                 if(o.first_person_arm&&int(slot)==f.first_person_slot)h.arm_mask|=1ull<<part;
             }
+        }
+        for(unsigned slot=0;slot<4;++slot){
+            SlotScan& s=scan[slot];
+            if(!s.active)continue;
+            auto& h=heroes[slot];
+            const uint32_t address=s.address,root=s.root,cls=s.cls,model=s.model;
+            uint64_t mask=s.mask;
+            const uint64_t joints=s.joints,swallowed=s.swallowed;
+            HeroAsset* asset=s.asset;
             if(int(slot)==f.first_person_slot){
                 if(!h.arm_mask)continue;
                 h.last_arm_view=prev&&prev->first_person_slot==int(slot)?prev->first_person_view:f.first_person_view;
                 h.arm_view=f.first_person_view;
             }
             if(asset&&(mask&asset->body_mask()))
-                hero_complete(*asset,f,slot,model,mask,h.pose,known&&h.model==model&&h.asset==asset?&before:nullptr,h.nodes.data());
+                hero_complete(*asset,f,slot,model,mask,h.pose,s.known&&h.model==model&&h.asset==asset?&s.before:nullptr,h.nodes.data());
             // No part of this hero is on screen yet. Players wear the colour of their place: have the pack ready.
             if(model==~0u&&!wait)hero_fetch(cls,slot);
-            if(loading){
+            if(s.loading){
                 h.ease=true;
                 hero_reset(h);h.model=model;h.joints=joints;
                 hero_hold(h);
@@ -531,6 +602,7 @@
             }
             const uint32_t first=h.nodes[std::countr_zero(asset->body_mask())];
             if(h.root!=root||h.model!=model||h.first!=first||h.asset!=asset)hero_reset(h);
+            if(hero_stage_wish.keep&&!h.solved())h.ease=true;
             // The solver still reads the joint of an item that has not been seen since the reset: no joint of an earlier
             // hero and no zero matrix, but the body joint nearest to its grip.
             if(!h.root&&!(mask&(1ull<<asset->held)))h.pose[asset->held]=h.pose[hero_grip(*asset)];
@@ -550,18 +622,14 @@
             h.time=f.state.game_time;h.ready=true;
             std::fill_n(h.aura,3,0.f);
             h.spell_node=0;
-            if((cls==2&&!asset->outfit->spell.empty())||(cls==10&&asset->book)){
-                uint32_t node=ram.u32(address+0x630);
-                if(node&&std::any_of(f.objects.begin(),f.objects.end(),
-                    [node](const SceneObject& o){return o.node==node;})){
-                    h.spell_node=node;
-                }
-            }
+            if(((cls==2&&!asset->outfit->spell.empty())||(cls==10&&asset->book))&&s.spell_want&&s.spell_seen)
+                h.spell_node=s.spell_want;
             hero_light_update(h,slot,ram,f);
         }
         // Light and GPU particle gathering precede the draws and read the
         // fitted pose, so every hero advances here, once per picture.
         hero_advance(f);
+        hero_view_advance(ram,f);
     }
     // Nothing is drawn for a hero whose fitted model is a moment away. A disk that needs longer shows the arcade model.
     void hero_hold(HeroInstance& h){
@@ -570,14 +638,14 @@
         h.pending=now-h.pending_since<std::chrono::seconds(4);
     }
     bool hero_pending(const SceneObject& o)const{
-        const unsigned j=o.obj_id&65535u;
+        const unsigned j=hero_part(o.obj_id);
         if(j>=hero::ensemble::joints)return false;
         for(const auto& h:heroes)if(h.pending&&h.model==(o.obj_id>>16)&&(h.joints>>j&1)&&h.nodes[j]==o.node)return true;
         return false;
     }
     HeroInstance* hero_instance(const SceneObject& o){
         for(auto& h:heroes)if(h.ready&&h.spell_node&&o.node==h.spell_node)return &h;
-        unsigned j=o.obj_id&65535u;
+        const unsigned j=hero_part(o.obj_id);
         if(j>=hero::ensemble::joints)return nullptr;
         for(auto& h:heroes)if(h.ready&&h.model==(o.obj_id>>16)&&((h.present|h.swallowed)&(1ull<<j))&&h.nodes[j]==o.node)return &h;
         return nullptr;
@@ -635,15 +703,47 @@
     }
     // The spell orb rides with its own triangles, the Jackal's seal with the book's centre fold.
     hero::Vec hero_magic(const HeroInstance& h)const{
+        if(const auto* view=hero_view(h))return view->palm;
         const auto& a=*h.asset;
         const size_t rider=a.warrior?0:a.book?a.book:a.outfit->spell.empty()?0:a.outfit->spell.front();
         if(!rider)return h.shown().magic;
+        if(const auto* d=hero_dressed(h);d&&!a.book&&d->palm_joint<hero::ensemble::joints)
+            return hero::transform(h.carry.shown[d->palm_joint],hero::transform(d->data.drape.back[d->palm_joint],d->palm));
         const hero::Vec p=hero_carry_point(a,h.carry.delta[1],rider,h.shown().magic);
         return h.carry.mix<1?hero::mix(hero_carry_point(a,h.carry.delta[0],rider,h.mesh[h.older].magic),p,h.carry.mix):p;
+    }
+    // The light of a staff (or of a bomb's fuse) where the figure's own model has it; false: the pack knows.
+    bool hero_own_point(const HeroInstance& h,bool tip,hero::Vec& out)const{
+        const auto* d=hero_dressed(h);
+        if(!d||!h.solved())return false;
+        const unsigned joint=tip?d->data.tip_joint:d->data.fuse_joint;
+        if(joint>=hero::ensemble::joints)return false;
+        const float* p=tip?d->data.tip:d->data.fuse;
+        const auto local=hero::transform(d->data.drape.back[joint],hero::Vec{p[0],p[1],p[2]});
+        if(!h.arm_mask&&d->data.own){
+            // Keep the emitter on the same prop as the vertices in hero_dress (reuse cached cleared pose from hero_advance).
+            if(h.carry.has_cleared&&h.carry.clear_owner==d&&h.carry.clear_baseY==h.baseY&&h.carry.clear_arm_mask==h.arm_mask){
+                out=hero::transform(h.carry.cleared[joint],local);
+                out.y+=h.carry.clear_lift;
+            }else{
+                auto adjusted=h.carry.shown;
+                const float lift=d->clearance.apply(adjusted,d->data.drape,std::max(h.shown().scale,1.e-6f),h.baseY);
+                out=hero::transform(adjusted[joint],local);
+                out.y+=lift;
+            }
+        }else out=hero::transform(h.carry.shown[joint],local);
+        return true;
+    }
+    hero::Vec hero_fuse(const HeroInstance& h)const{
+        if(const auto* view=hero_view(h))return view->fuse;
+        hero::Vec p;
+        return hero_own_point(h,false,p)?p:hero_point(h,h.asset->fuse);
     }
     // The glowing hand / orb point, or the tip that glints.
     hero::Vec hero_focus(const HeroInstance& h)const{
         const auto& a=*h.asset;
+        if(const auto* view=hero_view(h))return view->tip;
+        if(hero::Vec p;hero_own_point(h,true,p))return p;
         if(!a.has_focus)return {};
         return hero::mix(hero_point(h,a.focus[0]),hero_point(h,a.focus[1]),.5f);
     }
@@ -700,7 +800,7 @@
             uint64_t mask=0;
             const auto hidden=next->water_world.get();
             auto take=[&](const SceneObject& o){
-                const uint32_t part=o.obj_id&65535u;
+                const uint32_t part=hero_part(o.obj_id);
                 if(part>=h.nodes.size()||(o.obj_id>>16)!=h.model||o.node!=h.nodes[part]||!o.lodrec||o.limb_piece||
                    !(a.mask()&(1ull<<part))||(mask&(1ull<<part)))return;
                 const auto m=hero::compose(o.world,a.warrior?a.warrior->inverse[part]:a.outfit->inverse[part]);
@@ -857,6 +957,7 @@
             hero_workers.for_each(count,[&](size_t k){hero_solve(*now[k]);});
             for(size_t k=0;k<count;++k)upload[now[k]-heroes.data()]=hero_publish(*now[k]);
         }
+        bool dirty[4]{};
         for(size_t i=0;i<4;++i){
             auto& h=heroes[i];
             if(!h.ready)continue;
@@ -878,8 +979,31 @@
                 c.now=h.clock;c.shown=h.pose;c.spell=h.spell_node!=0;c.colour=h.colour;
                 if(c.mix<1)hero_bone_motion(*h.asset,h.mesh[h.older].pose,h.pose,c.delta[0]);
                 hero_bone_motion(*h.asset,m.pose,h.pose,c.delta[1]);
-                hero_build_vertices(h,upload[i]);
+                dirty[i]=true;
+                ++dress_gpu[i].pose_gen;
+            }else if(dress_gpu[i].for_hands&&!h.arm_mask&&h.asset->view){
+                // Split screen: his own first-person pane built the figure without clearance and ground, the others show all of it.
+                // (Without hands of their own the first-person view draws this figure's arms, and their motion needs both pictures alike.)
+                dirty[i]=true;
+                ++dress_gpu[i].pose_gen;
             }
+            // Cache cleared pose once per frame so hero_dress_prepare() and hero_own_point() never copy 40 bones or rerun clearance.
+            const auto* d=hero_dressed(h);
+            if(d&&d->data.own&&!h.arm_mask){
+                if(dirty[i]||!c.has_cleared||c.clear_owner!=d||c.clear_baseY!=h.baseY||c.clear_arm_mask!=h.arm_mask){
+                    c.cleared=c.shown;
+                    c.clear_lift=d->clearance.apply(c.cleared,d->data.drape,std::max(h.shown().scale,1.e-6f),h.baseY);
+                    c.clear_owner=d;c.clear_baseY=h.baseY;c.clear_arm_mask=h.arm_mask;c.has_cleared=true;
+                }
+            }else{
+                c.has_cleared=false;c.clear_lift=0.f;c.clear_owner=nullptr;
+            }
+        }
+        hero_build_vertices_batch(dirty,upload);
+        for(size_t i=0;i<4;++i){
+            auto& h=heroes[i];
+            if(!h.ready)continue;
+            auto& c=h.carry;
             h.drift=h.shown().flow;
             h.focus_time=h.asset->has_focus&&(h.present&(1ull<<h.asset->focus_bone))?h.shown().focus_time:-1;
             if(!mode||!h.solve.idle())continue;
@@ -897,44 +1021,75 @@
         }
         hero_dress_shadows(f);
     }
-    void hero_build_vertices(HeroInstance& h,const HeroMesh* fresh){
-        const size_t slot=&h-heroes.data();
-        auto& g=hero_gpu[slot];
-        const auto& a=*h.asset;
-        const auto& m=h.shown();
-        const UINT count=UINT(m.solved.size());
-        hero_model_buffers(h,g);
-        if(fresh){
-            auto& u=g.uploads[fresh->upload];
-            auto* to=g.solved[h.newer].get();
-            cmd->CopyBufferRegion(to,0,u.buffer.get(),0,count*sizeof(hero::CarrySolved));
-            const auto ready=transition(to,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            cmd->ResourceBarrier(1,&ready);
-            u.busy=false;u.serial=hero_serial;
-        }
+    // Batched vertex compute across all dirty heroes: groups solved copies, carry UAV transitions,
+    // dress UAV transitions, and final VB|SRV transitions so all heroes overlap in GPU compute.
+    void hero_build_vertices_batch(const bool dirty[4],const HeroMesh* const fresh[4]){
         using Gpu=hero::HeroCarryGpu;
+        D3D12_RESOURCE_BARRIER pre[8]{};
+        UINT npre=0;
+        bool any_dirty=false;
+        for(size_t slot=0;slot<4;++slot){
+            if(!dirty[slot])continue;
+            any_dirty=true;
+            auto& h=heroes[slot];
+            auto& g=hero_gpu[slot];
+            const UINT count=UINT(h.shown().solved.size());
+            hero_model_buffers(h,g);
+            if(fresh[slot]){
+                auto& u=g.uploads[fresh[slot]->upload];
+                auto* to=g.solved[h.newer].get();
+                cmd->CopyBufferRegion(to,0,u.buffer.get(),0,count*sizeof(hero::CarrySolved));
+                pre[npre++]=transition(to,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                u.busy=false;u.serial=hero_serial;
+            }
+            pre[npre++]=transition(g.vertices[g.now].get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        if(!any_dirty)return;
+        if(npre)cmd->ResourceBarrier(npre,pre);
         if(!hero_constants)hero_constants_p=map_buffer(hero_constants,uint64_t(kFrameContexts)*4*Gpu::kCbStride,"hero constants");
-        const auto& c=h.carry;
-        hero::CarryConstants cb{};
-        for(int s=c.mix<1?0:1;s<2;++s)for(size_t j=0;j<hero::ensemble::joints;++j)for(int r=0;r<3;++r)for(int k=0;k<4;++k)
-            cb.bone[s][3*j+r][k]=c.delta[s][j][3*k+r];
-        cb.count=count;cb.mix=c.mix;
-        cb.spell=a.warrior||a.outfit->spell.empty()?Gpu::kNoSpell:h.spell_node?Gpu::kSpellLit:Gpu::kSpellHidden;
-        const auto magic=hero_magic(h);
-        cb.magic[0]=magic.x;cb.magic[1]=magic.y;cb.magic[2]=magic.z;cb.perScale=1.f/std::max(m.scale,1.e-6f);
-        const uint64_t at=(uint64_t(ctx_index)*4+slot)*Gpu::kCbStride;
-        std::memcpy(hero_constants_p+at,&cb,sizeof cb);
-        auto* vertices=g.vertices[g.now].get();
-        const auto open=transition(vertices,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        cmd->ResourceBarrier(1,&open);
-        hero_carry_gpu->run(cmd.get(),hero_constants->GetGPUVirtualAddress()+at,g.fixed->GetGPUVirtualAddress(),
-                            g.solved[c.mix<1?h.older:h.newer]->GetGPUVirtualAddress(),g.solved[h.newer]->GetGPUVirtualAddress(),
-                            vertices->GetGPUVirtualAddress(),count);
-        bound_pso=nullptr;
-        const auto close=transition(vertices,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        cmd->ResourceBarrier(1,&close);
-        hero_dress_build(h,g);
+        for(size_t slot=0;slot<4;++slot){
+            if(!dirty[slot])continue;
+            auto& h=heroes[slot];
+            auto& g=hero_gpu[slot];
+            const auto& a=*h.asset;
+            const auto& m=h.shown();
+            const UINT count=UINT(m.solved.size());
+            const auto& c=h.carry;
+            hero::CarryConstants cb{};
+            for(int s=c.mix<1?0:1;s<2;++s)for(size_t j=0;j<hero::ensemble::joints;++j)for(int r=0;r<3;++r)for(int k=0;k<4;++k)
+                cb.bone[s][3*j+r][k]=c.delta[s][j][3*k+r];
+            cb.count=count;cb.mix=c.mix;
+            cb.spell=a.warrior||a.outfit->spell.empty()?Gpu::kNoSpell:h.spell_node?Gpu::kSpellLit:Gpu::kSpellHidden;
+            const auto magic=hero_magic(h);
+            cb.magic[0]=magic.x;cb.magic[1]=magic.y;cb.magic[2]=magic.z;cb.perScale=1.f/std::max(m.scale,1.e-6f);
+            const uint64_t at=(uint64_t(ctx_index)*4+slot)*Gpu::kCbStride;
+            std::memcpy(hero_constants_p+at,&cb,sizeof cb);
+            hero_carry_gpu->run(cmd.get(),hero_constants->GetGPUVirtualAddress()+at,g.fixed->GetGPUVirtualAddress(),
+                                g.solved[c.mix<1?h.older:h.newer]->GetGPUVirtualAddress(),g.solved[h.newer]->GetGPUVirtualAddress(),
+                                g.vertices[g.now]->GetGPUVirtualAddress(),count);
+            bound_pso=nullptr;
+        }
+        ID3D12Resource* dress_out[4]{};
+        D3D12_RESOURCE_BARRIER mid[8]{};
+        UINT nmid=0;
+        for(size_t slot=0;slot<4;++slot){
+            if(!dirty[slot])continue;
+            auto& h=heroes[slot];
+            auto& g=hero_gpu[slot];
+            mid[nmid++]=transition(g.vertices[g.now].get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            if((dress_out[slot]=hero_dress_prepare(h,g)))
+                mid[nmid++]=transition(dress_out[slot],D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        if(nmid)cmd->ResourceBarrier(nmid,mid);
+        D3D12_RESOURCE_BARRIER post[4]{};
+        UINT npost=0;
+        for(size_t slot=0;slot<4;++slot){
+            if(!dress_out[slot])continue;
+            hero_dress_dispatch(heroes[slot],hero_gpu[slot]);
+            post[npost++]=transition(dress_out[slot],D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        }
+        if(npost)cmd->ResourceBarrier(npost,post);
     }
     // Index the original fitted mesh by the visible arm joints. Reuse the
     // character's skinned vertices, material passes and motion history.
@@ -979,7 +1134,8 @@
         rows_from(v.view_matrix,src.mv);rows_from(pv.view_matrix,src.pmv);
         src.uvx[0]=src.uvx[1]=src.uvs[0]=src.uvs[1]=1;
         src.uvx[2]=src.uvx[3]=src.uvs[2]=src.uvs[3]=0;
-        src.rtclass=2;
+        // First-person viewmodels use a distorted depth lens (g.lens): exclude them from RT G-buffer shading/AO/reflections.
+        src.rtclass=(!mirror_only&&hero_view(h))?0u:2u;
         src.rtmaterial[0]=2;src.rtmaterial[1]=.51f;
         src.flags=0;
         static constexpr float dye[]={2,1,0,3};
@@ -1014,30 +1170,60 @@
         auto* indices=h.arm_mask?gpu.arm_indices.get():gpu.indices.get();
         const D3D12_INDEX_BUFFER_VIEW ib{indices->GetGPUVirtualAddress(),h.arm_mask?UINT(indices->GetDesc().Width):index_bytes,DXGI_FORMAT_R32_UINT};
         const bool show_item=(h.present&(1ull<<a.held))!=0;
-        const bool dressed=!mirror_only&&hero_dress_draw(h,src,ds,fog_on,show_item);
-        cmd->IASetVertexBuffers(0,2,streams);
-        bound_vb=-1;
-        cmd->IASetIndexBuffer(&ib);
+        if(hero_stage_wish.keep)hero_stage_scissor(unsigned(&h-heroes.data()));
+        const bool dressed=!mirror_only&&(hero_view(h)?hero_view_draw(h,src,ds,fog_on):hero_dress_draw(h,src,ds,fog_on,show_item));
         uint32_t idx=0;
         bool submitted=true;
-        // A dressed hero is drawn already; the water still mirrors the pack.
-        for(unsigned pass=0;pass<passes&&(!dressed||water_on);++pass){
-            unsigned total=a.warrior?a.warrior->sizes[pass]:unsigned(a.outfit->indices.size());
-            unsigned n=show_item?total:a.body_sizes[pass];
-            if(h.arm_mask)n=total=gpu.arm_sizes[pass];
-            if(!n){idx+=total;continue;}
-            DrawCB cb=src;
-            if(h.arm_mask){
-                rows_from(h.arm_view,cb.mv);
-                rows_from(h.last_arm_view,cb.pmv);
+        if(!dressed){
+            cmd->IASetVertexBuffers(0,2,streams);
+            bound_vb=-1;
+            cmd->IASetIndexBuffer(&ib);
+            for(unsigned pass=0;pass<passes;++pass){
+                unsigned total=a.warrior?a.warrior->sizes[pass]:unsigned(a.outfit->indices.size());
+                unsigned n=show_item?total:a.body_sizes[pass];
+                if(h.arm_mask)n=total=gpu.arm_sizes[pass];
+                if(!n){idx+=total;continue;}
+                DrawCB cb=src;
+                if(h.arm_mask){
+                    rows_from(h.arm_view,cb.mv);
+                    rows_from(h.last_arm_view,cb.pmv);
+                }
+                cb.shademode=a.warrior?5u+pass:6u;
+                Tex* tex=a.warrior?(pass?&a.maps[pass-1]:nullptr):&a.maps[0];
+                if(!submit(ds,cb,tex,nullptr,false,fog_on)){submitted=false;break;}
+                if(water_on&&!mirror_only)remember_mirror_draw(n,idx,0,-1,false,vb,ib);
+                cmd->DrawIndexedInstanced(n,1,idx,0,0);stats.triangles+=n/3;
+                idx+=total;
             }
-            cb.shademode=a.warrior?5u+pass:6u;
-            Tex* tex=a.warrior?(pass?&a.maps[pass-1]:nullptr):&a.maps[0];
-            if(!submit(ds,cb,tex,nullptr,false,fog_on)){submitted=false;break;}
-            if(water_on&&!mirror_only)remember_mirror_draw(n,idx,0,-1,false,vb,ib);
-            if(!dressed){cmd->DrawIndexedInstanced(n,1,idx,0,0);stats.triangles+=n/3;}
-            idx+=total;
+        }else if(water_on&&!mirror_only){
+            // A dressed hero is already drawn; record only the mirror replay CB + metadata without PSO/descriptor state churn.
+            const uint32_t srv1=char_map_srv?char_map_srv:kSrvWhite;
+            const uint32_t room_srv=bound_root_srv[4];
+            for(unsigned pass=0;pass<passes;++pass){
+                unsigned total=a.warrior?a.warrior->sizes[pass]:unsigned(a.outfit->indices.size());
+                unsigned n=show_item?total:a.body_sizes[pass];
+                if(h.arm_mask)n=total=gpu.arm_sizes[pass];
+                if(!n){idx+=total;continue;}
+                if(draw_count>=kMaxDraws){++stats.draws_dropped;submitted=false;break;}
+                DrawCB cb=src;
+                if(h.arm_mask){
+                    rows_from(h.arm_view,cb.mv);
+                    rows_from(h.last_arm_view,cb.pmv);
+                }
+                cb.shademode=a.warrior?5u+pass:6u;
+                cb.fbz=ds.fbz;cb.atest=ds.atest_ref;cb.blend_src=ds.blend_src;cb.blend_dst=ds.blend_dst;
+                std::memcpy(cb.c0,ds.c0,16);std::memcpy(cb.c1,ds.c1,16);
+                Tex* tex=a.warrior?(pass?&a.maps[pass-1]:nullptr):&a.maps[0];
+                if(tex&&tex->valid)cb.flags|=F_TEX0|(tex->clamp_s?F_CLAMP_S0:0)|(tex->clamp_t?F_CLAMP_T0:0);
+                if(ds.fog)cb.flags|=F_FOG;
+                if(fog_on)cb.flags|=F_FOG_ON;
+                std::memcpy(fx->cb_draw_p+static_cast<size_t>(draw_count)*kDrawStride,&cb,sizeof cb);
+                const uint32_t srv0=tex&&tex->valid?tex->srv:kSrvWhite;
+                mirror_draws.push_back({draw_count++,n,idx,0,-1,false,srv0,srv1,room_srv,vb,ib});
+                idx+=total;
+            }
         }
+        if(hero_stage_wish.keep)cmd->RSSetScissorRects(1,&scissor_cur);
         const D3D12_INDEX_BUFFER_VIEW scene_ib{ib_static->GetGPUVirtualAddress(),UINT(kStaticIb),DXGI_FORMAT_R32_UINT};
         cmd->IASetIndexBuffer(&scene_ib);
         bind_still_vertices();

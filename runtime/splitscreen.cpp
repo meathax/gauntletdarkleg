@@ -744,7 +744,9 @@ bool party_load(const uint8_t* data, size_t size) {
     // The checkpoint comes from another PC: every loaded value the hooks index with must be in range
     // (g_ctx[g_owner], g_order[g_ipass], g_hid[0..g_nhid) and the guest words unhide() writes back).
     bool sane = at == size && g_owner >= -1 && g_owner < 4 && g_nhid >= 0 && g_nhid <= int(kTrkMax) &&
-                g_npass >= 0 && g_npass <= 4 && g_ipass >= 0 && g_ipass <= 4;
+                g_npass >= 0 && g_npass <= 4 && g_ipass >= 0 && g_ipass <= g_npass &&
+                (!g_looping || (g_npass > 0 && g_ipass < g_npass)) &&
+                (!g_in_pass || g_owner >= 0);
     for (int o : g_order) if (o < 0 || o > 3) sane = false;
     for (int i = 0; sane && i < g_nhid; ++i)
         if (g_hid[i].slot < kTracked || g_hid[i].slot >= kTracked + kTrkMax * kTrkStride || (g_hid[i].slot - kTracked) % kTrkStride) sane = false;

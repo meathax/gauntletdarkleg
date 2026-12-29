@@ -18,6 +18,14 @@ if(EXISTS "${GDL_LIBCHDR_DIR}/unity.c")
   foreach(opt ANIM_UTILS CWEBP DWEBP GIF2WEBP IMG2WEBP VWEBP WEBPINFO LIBWEBPMUX WEBPMUX EXTRAS WEBP_JS FUZZTEST)
     set(WEBP_BUILD_${opt} OFF CACHE BOOL "" FORCE)
   endforeach()
+  # One build for several Mac processors: libwebp finds no SIMD that suits them all and would then pass -mno-sse2, which
+  # Apple's headers refuse on x86_64. These answers to its checks leave those flags out; it uses its plain C code.
+  list(LENGTH CMAKE_OSX_ARCHITECTURES GDL_MAC_ARCHITECTURES)
+  if(APPLE AND GDL_MAC_ARCHITECTURES GREATER 1)
+    foreach(flag -mno-avx2 -mno-sse4.1 -mno-sse2)
+      set("FLAG_${flag}" OFF CACHE INTERNAL "")
+    endforeach()
+  endif()
   add_subdirectory("${GDL_LIBWEBP_DIR}" "${CMAKE_BINARY_DIR}/libwebp" EXCLUDE_FROM_ALL)
   add_library(gdl_import STATIC runtime/import/game_data.cpp runtime/import/chd_image.cpp runtime/import/hashes.cpp
     runtime/import/movie_pack.cpp)

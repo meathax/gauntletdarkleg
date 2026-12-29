@@ -23,6 +23,12 @@ using console::Ram;
 using console::record;
 std::mutex seat_mutex;
 std::array<Seat,4> seats;
+// Under seat_mutex, after `seats` changed: the flags seated() reads.
+void publish_flags(){
+    uint32_t flags=0;
+    for(int p=0;p<4;++p)if(seats[size_t(p)].set)flags|=1u<<p;
+    seat_flags.store(flags,std::memory_order_release);
+}
 // Simulation thread.
 std::array<std::vector<uint8_t>,4> last_block;   // last block captured per slot
 std::array<std::vector<uint8_t>,4> injected;     // block brought in, until the game packs a different one
@@ -122,7 +128,7 @@ void set_seat(int slot,const Seat &seat){
     if(slot<0||slot>3)return;
     {
         std::lock_guard lock(seat_mutex);
-        seats[size_t(slot)]=seat;seats[size_t(slot)].set=true;
+        seats[size_t(slot)]=seat;seats[size_t(slot)].set=true;publish_flags();
         profile::set_shown_name(slot,seat.name);
     }
 }
@@ -130,23 +136,18 @@ void clear_seat(int slot){
     if(slot<0||slot>3)return;
     {
         std::lock_guard lock(seat_mutex);
-        seats[size_t(slot)]=Seat{};
+        seats[size_t(slot)]=Seat{};publish_flags();
         profile::set_shown_name(slot,{});
     }
 }
 void clear_seats(){
     {
-        std::lock_guard lock(seat_mutex);seats.fill(Seat{});
+        std::lock_guard lock(seat_mutex);seats.fill(Seat{});publish_flags();
         for(int p=0;p<4;++p)profile::set_shown_name(p,{});
     }
 }
 Seat seat(int slot){Seat s;get(slot,s);return s;}
-// The per-frame hooks and the input thread ask only for the flag or the name: no copy of the block to bring in.
-bool seated(int slot){
-    if(slot<0||slot>3)return false;
-    std::lock_guard lock(seat_mutex);
-    return seats[size_t(slot)].set;
-}
+// The per-frame hooks and the input thread ask only for the flag (seated) or the name: no copy of the block to bring in.
 std::string seat_name(int slot){
     if(slot<0||slot>3)return {};
     std::lock_guard lock(seat_mutex);
@@ -177,7 +178,7 @@ bool apply_table(const std::vector<uint8_t> &t){
     }
     {
         std::lock_guard lock(seat_mutex);
-        seats=std::move(next);
+        seats=std::move(next);publish_flags();
         for(int p=0;p<4;++p){
             profile::set_shown_name(p,seats[size_t(p)].name);
         }
@@ -284,7 +285,7 @@ bool move_player(const Ram &ram,int from,int to){
     ram.put32(kInGameWord,(in&~(1u<<f))|(1u<<t));
     {
         std::lock_guard lock(seat_mutex);
-        std::swap(seats[size_t(from)],seats[size_t(to)]);
+        std::swap(seats[size_t(from)],seats[size_t(to)]);publish_flags();
         for(int i=0;i<2;++i){
             const int p=i==0?from:to;
             profile::set_shown_name(p,seats[size_t(p)].set?seats[size_t(p)].name:std::string());
@@ -315,8 +316,9 @@ void step(recomp_context *ctx,const Ram &ram,uint32_t pc,uint32_t raw){
     case kNameEntry:name_entry(ram,int(ctx->r4&3u));return;
     case kCodeEntry:code_entry(ram,int(ctx->r4&3u));return;
     case kSoundName:case kSoundCode:
-        // "Enter your initials" / "Enter your password": there is nothing to enter any more.
-        gdl_transfer(ctx,uint32_t(ctx->r31));return;
+        // "Enter your initials" / "Enter your password": there is nothing to enter any more for seated PC heroes.
+        if(seated(int(ctx->r4&3u)))gdl_transfer(ctx,uint32_t(ctx->r31));
+        return;
     case kSoundOk:
         if(seated(int(ctx->r4&3u)))gdl_transfer(ctx,uint32_t(ctx->r31));
         return;
@@ -377,7 +379,8 @@ void step(recomp_context *ctx,const Ram &ram,uint32_t pc,uint32_t raw){
         }
         return;
     case kSelectPrint:case kMapPrintA:case kMapPrintB:
-        if(raw==kJalTextPrintf&&gdl_profile_no_timers)ram.put32(uint32_t(ctx->r29)+0x10u,kEmptyString);   // the count-down number prints nothing
+        // Skip the timer call entirely. Its delay slot only supplies a printf argument.
+        if(raw==kJalTextPrintf&&gdl_profile_no_timers)gdl_transfer(ctx,pc+8u);
         return;
     default:return;
     }

@@ -10,7 +10,7 @@
 
 Play the arcade version of **Gauntlet: Dark Legacy** natively on Windows, Linux, Steam Deck and macOS. Recruit AI companions, team up with friends, or explore the realms solo. On Windows, switch between the overhead camera and a first-person view through your hero’s eyes.
 
-**[Download v2.6](https://github.com/meathax/gauntletdarkleg/releases/tag/v2.6)** · [What’s new](#whats-new-in-v26) · [Installation and saves](#play)
+**[Download v3.0](https://github.com/meathax/gauntletdarkleg/releases/tag/v3.0)** · [What’s new](#whats-new-in-v30) · [Installation and saves](#play)
 
 ![Gauntlet: Dark Legacy Arcade Enhanced title screen with Multiplayer, Hall of Heroes and Achievements](docs/screenshots/readme/title-screen-menu.webp)
 
@@ -25,11 +25,17 @@ Play the arcade version of **Gauntlet: Dark Legacy** natively on Windows, Linux,
 > [!IMPORTANT]
 > Bring your own **Gauntlet Dark Legacy DL 2.52 arcade data**: the hard disk (`gauntdl.chd`, or a raw `gauntdl.img` dump) and the matching MAME ROM set `gauntdl.zip`. No original game data is included with this release — no disk image, ROMs, game art or audio — so you must provide your own legally obtained copy. First-run setup builds everything that needs it from your files.
 
-## What's new in v2.6
+## What's new in v3.0
 
-- **Gore & combat effects (Windows).** Overhauled **Blood & Guts** with enemy splitting, pose-scaled anatomical gore, tighter blood/limb arcs, refined blood spray and stains, and boss exclusions. Removed turbo-ready player auras, rage pulse effects, and their HUD/chime/rumble cues.
-- **HD audio.** Enemy kills now play protected, louder HD death cries and recover previously missed kill cues.
-- **Camera, controls & netplay.** Each round starts at arcade camera height (keeping manual camera adjustments during play), custom D-pad bindings are preserved, and netplay bounds input gaps cleanly.
+- **All 64 heroes rebuilt (Windows).** Every class and alter ego has a new detailed body and outfit in all four player colours, with cloth, capes and hair that move, better grips and hand poses, and new animation. **Options → Character models & textures** switches between **Default** (arcade originals) and **New**.
+- **New first-person arms, weapons and moves (Windows)** for all 16 classes, with a wider default view.
+- **3D character select (Windows).** Live 3D heroes stand on the select stage, and the HD portraits are now rendered from the new models.
+- **Bestiary.** Recruit 71 monster forms as AI companions in offline play, including demons, golems, gargoyles, hell priests and Death. Each has its own weapon, Turbo and fighting style.
+- **Smarter companions.** They keep out of your way and your view, get off traps and out of corners, and hold together better in a fight.
+- **Gore, explosions and mist (Windows).** Sculpted gore with flowing blood, filmed fire and smoke, wounds where the blow landed, reworked ground mist and Living Fog.
+- **Remastered original sound.** The arcade music, effects and voices are remastered live from your own disk, and the in-game music slider works after a fast boot.
+- **Online play on Linux.** Linux players can use online lobbies with other Linux players on the same version.
+- **Faster.** Quicker first import, near-instant Exit to Menu, a shorter wait for character select and a faster software renderer.
 
 ### Fast loading & controller defaults
 
@@ -70,7 +76,7 @@ Recruit up to three teammates from the title or pause menu for offline solo or l
 ## Key features
 
 - **Enhanced 3D character models (all 64 heroes & alter egos)** — completely rebuilt high-resolution 3D hero models with sculpted weapons, heraldic textures, articulated strides and casting poses, simulated cloth and hair physics, dynamic scene and combat lighting, player-coloured rim lighting, and true motion vectors. Switch between **Enhanced** and **Arcade** character models anytime in Options.
-- **[AI companions](#ai-companions-that-give-you-room)** — choose from 42 heroes with class-specific tactics, smooth analog steering, hazard avoidance and boss targeting.
+- **[AI companions](#ai-companions-that-give-you-room)** — choose from the heroes and 71 Bestiary monster forms, with class-specific tactics, smooth analog steering, hazard avoidance and boss targeting.
 - **Widescreen and ultrawide support**
 - **Fully uncapped frame rates** — arcade 30 Hz game logic paired with smooth interpolated display rates (**Original 30 FPS**, **60–360 FPS**, or **Uncapped**), plus Steam Deck and Steam Machine presets.
 - **Next-generation path-traced lighting** — ray-traced shadows, checkerboard direct RT lighting above 1440p, DLSS, DLAA, FSR, XeSS, and frame generation. Quality presets from Low to Ultra (path tracing), picked for your PC on first start; Arcade restores the original picture.

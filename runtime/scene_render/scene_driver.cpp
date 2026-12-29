@@ -342,7 +342,8 @@ bool SceneDriver::present(double display_fields, const GuestRam& ram, const Outp
                 v.pitch.store(eye.pitch());
                 if(shared){
                     v.cx.store(.5f);v.cy.store(.5f);v.height.store(1);
-                    eye.project(ram,cur_,renderer_->game_width());
+                    const bool arcade_hud=!split::g_minimal_hud.load(std::memory_order_relaxed);
+                    eye.project(ram,cur_,renderer_->game_width(),1.f,256.f,192.f,384.f,arcade_hud);
                     v.width.store(1);
                 }
                 shown.repeat=false;

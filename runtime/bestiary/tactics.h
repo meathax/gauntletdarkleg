@@ -7,7 +7,7 @@
 #include <cstddef>
 
 namespace gdl::bestiary {
-// How an AI companion fights in each of the 54 bodies. Plain numbers in and
+// How an AI companion fights in each of the bodies. Plain numbers in and
 // out: runtime/autoplay.cpp asks, tests/bestiary_tests.cpp checks. The
 // companion code is built as C++17, so nothing newer in here. The renderer
 // includes it after windows.h: no variables named near or far.
@@ -41,16 +41,17 @@ struct Plan {
     float blast=0;      // the radius of its explosion
     float group=0;      // a target counts for more with others this near to it
     float speed=0;      // of the missile
+    bool nimble=false;  // springs aside from every blow, not only when hurt
+    bool stubborn=false;// stands its ground: too heavy to hop about
 };
 
 inline constexpr Duty duty(const Form& f) {
-    if(f.key[3]=='A')return Duty::Archer;
-    if(f.key[3]=='B')return Duty::Bomber;
+    if(f.specialist())return f.shot==Arrow?Duty::Archer:Duty::Bomber;
     if(f.casts())return Duty::Caster;
     switch(f.family) {
-    case Troll: case Knight: case Tree: return Duty::Front;
-    case Grunt: case Lizard: return Duty::Charger;
-    case Mummy: case Ice: return Duty::Control;
+    case Troll: case Knight: case Tree: case Golem: return Duty::Front;
+    case Grunt: case Lizard: case Gargoyle: return Duty::Charger;
+    case Mummy: case Ice: case Reaper: return Duty::Control;
     case Sorcerer: return Duty::Caster;
     case Imp: return Duty::Skirmisher;
     default: return Duty::Fighter; // skeletons, zombies, plague soldiers
@@ -71,9 +72,14 @@ inline constexpr float strike(const Form& f) {
         {3.4f,3.4f,3.6f}, // Ice
         {3.4f,3.4f,3.2f}, // Plague
         {3.0f,2.8f,2.4f}, // Imp
+        {2.8f,2.8f,3.4f}, // Demon
+        {4.0f,4.0f,4.0f}, // Golem
+        {4.2f,4.2f,4.2f}, // Gargoyle
+        {4.0f,4.0f,4.0f}, // Priest
+        {3.6f,3.6f,3.6f}, // Reaper
     };
     static_assert(std::size(reach)==FamilyCount);
-    return reach[f.family][f.key[3]-'1'];
+    return reach[f.family][f.rank()];
 }
 // `loaded`: a Turbo has filled the hand with a spread (Abilities::burst).
 inline constexpr Plan plan(const Form& f,bool loaded=false) {
@@ -83,11 +89,12 @@ inline constexpr Plan plan(const Form& f,bool loaded=false) {
     // The top ranks throw fire like the arcade's, everybody else in the hand's
     // reach. A loaded spread is the donor's, a Wizard's bolts or a Jester's
     // bombs, and lasts three seconds: throw it from where they stand.
-    if(f.casts())return {d,9.f,loaded?0.f:2.5f,true,0.f,loaded?3.5f:0.f,20.f};
+    if(f.casts())return {d,9.f,loaded?0.f:2.5f,true,0.f,loaded?3.5f:0.f,f.fire_speed()};
     if(loaded && d==Duty::Caster)return {d,9.f,0.f,true,0.f,3.5f,40.f};
-    if(loaded && d==Duty::Skirmisher)return {d,9.f,0.f,true,2.f,3.f,50.f};
-    const bool packs=d==Duty::Charger || f.family==Skeleton;
-    return {d,strike(f),0.f,false,0.f,packs?4.f:0.f,0.f};
+    if(loaded && d==Duty::Skirmisher)return {d,9.f,0.f,true,2.f,3.f,50.f,true};
+    const bool packs=d==Duty::Charger || f.family==Skeleton || f.family==Golem || f.family==Demon;
+    return {d,strike(f),0.f,false,0.f,packs?4.f:0.f,0.f,
+            d==Duty::Skirmisher || f.family==Gargoyle || f.family==Reaper,f.family==Golem};
 }
 
 // The simulation tells the AI, which decides on another thread. Game time
@@ -173,6 +180,26 @@ inline float taste(const Form& f,const Plan& p,const Target& t,bool hurt) {
     case Duty::Fighter:
         if(f.family==Zombie && hurt)want=std::max(0.f,3.f-.5f*t.distance); // the next bite heals
         break;
+    }
+    // The rare ones have a mind of their own.
+    switch(f.family) {
+    case Golem: // too slow to run after anybody. It walks into whoever stands thickest
+        want+=(t.big?1.5f:0.f)-.35f*std::max(0.f,t.distance-6.f)-(t.shoots && t.distance>7.f?1.5f:0.f);
+        break;
+    case Gargoyle: // comes down on those at the back, never on one already cornered
+        want+=(t.distance>4.f && t.distance<11.f?1.f:0.f)+(t.shoots?1.f:0.f)-(t.taken?1.f:0.f);
+        break;
+    case Reaper: // each touch drains: the fullest life first, and any when its own runs low
+        want+=std::clamp((t.life-15.f)*.06f,0.f,2.f)+(hurt?std::max(0.f,2.5f-.5f*t.distance):0.f);
+        break;
+    case Demon: // the claws like a fresh victim, the fire one that stands still
+        if(!p.shoots)want+=(t.his?1.5f:0.f)+(t.taken?-.5f:.5f);
+        else if(t.held)want+=1.f;
+        break;
+    case Priest: // its bolt is so fast that nobody sidesteps it: the dangerous ones first
+        want+=(t.his?2.f:0.f)+(t.big?1.5f:0.f)+std::min(1.5f,std::max(0.f,t.drift-1.5f));
+        break;
+    default:break;
     }
     // The mark makes everybody's blows count for more: spread it, big ones first.
     if(f.family==Plague && !f.specialist())

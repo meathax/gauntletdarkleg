@@ -24,9 +24,45 @@ float3 hero_spark(float2 p, float4 colour) {
         float etch = saturate(1.-arc/width)*(.012/width);
         float outer = saturate(1.-abs(r-.75)/width)*(.012/width);
         light = colour.rgb*(etch*1.8 + outer*petals*petals*2.4 + .26*exp2(-6.*r2));
-    } else {
+    } else if (profile < 3.5) {
         float cut = abs(p.x)+abs(p.y);
         light = hot*saturate(1.-2.2*cut) + colour.rgb*exp2(-6.*r2);
+    } else {
+        float r = sqrt(r2);
+        float aa = clamp(fwidth(r),.009,.085);
+        float2 axis = p/max(r,.001);
+        float wave = 2.*axis.x*axis.y;
+        if (profile < 4.5) {
+            // Circular projected sphere. Rotate the light within the sphere,
+            // keeping the silhouette independent of the card angle.
+            const float radius = .318;
+            float rim = abs(r-radius);
+            float inside = 1.-smoothstep(radius-aa,radius+aa,r);
+            float3 n = float3(p/radius,sqrt(saturate(1.-r2/(radius*radius))));
+            float facing = saturate(dot(n,float3(-.46,-.68,.57)));
+            float shell = exp2(-rim*58.)*(.58+.77*facing);
+            // Two curved sheets of energy intersect the front hemisphere.
+            float a = dot(n,float3(.34,.81,.47))-.25+.16*sin(5.*n.x+2.*n.z);
+            float b = dot(n,float3(-.68,.29,.63))-.49+.12*sin(6.*n.y-3.*n.z);
+            float strands = (.59*exp2(-14.*abs(a))+.40*exp2(-19.*abs(b)))*inside;
+            float core = exp2(-8.*dot(n.xy,n.xy));
+            light = colour.rgb*(.41*exp2(-10.*r2)+.25*exp2(-20.*rim)+
+                    inside*(.12+.21*facing)+shell*.88+strands) +
+                    hot*(.99*core+shell*.34+strands*.67+.60*pow(facing,24.)*inside);
+        } else if (profile < 5.5) {
+            // Crescent and lone star above the open book.
+            float crescent = smoothstep(-aa,aa,.34-r)*smoothstep(-aa,aa,length(p-float2(.11,-.095))-.293);
+            float2 star = abs(p-float2(.17,-.13));
+            float glint = exp2(-37.*min(star.x,star.y)-46.*dot(star,star));
+            light = hot*(crescent+glint) + colour.rgb*.44*exp2(-11.*r2);
+        } else {
+            // Paired broken arcs with tapered ends and small luminous knots.
+            float d = abs(r-.575-.095*wave);
+            float stroke = saturate(1.-d/aa)*(.022/aa);
+            float ends = smoothstep(.12,.85,abs(axis.x));
+            float knot = abs(abs(p.x)-.575)+abs(p.y);
+            light = colour.rgb*(stroke*2.1+exp2(-27.*d)*.45)*ends + hot*exp2(-30.*knot);
+        }
     }
     return light*(colour.a*fade*fade);
 }

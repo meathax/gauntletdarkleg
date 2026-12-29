@@ -125,7 +125,11 @@ bool replace_profile(const std::filesystem::path &path,const std::string &text){
         auto stage=bak;stage+=".tmp";
         std::filesystem::copy_file(path,stage,std::filesystem::copy_options::overwrite_existing,ec);
         if(!ec)replace_file(stage,bak,ec);
-        if(ec)std::fprintf(stderr,"Save: could not update profile backup: %s\n",ec.message().c_str());
+        if(ec){
+            std::error_code rm_ec;
+            std::filesystem::remove(stage,rm_ec);
+            std::fprintf(stderr,"Save: could not update profile backup: %s\n",ec.message().c_str());
+        }
     }
     if(!replace_file(tmp,path,ec)){std::filesystem::remove(tmp,ec);return false;}
     backup_primary=true;
@@ -349,7 +353,9 @@ static bool open_locked(const std::filesystem::path &folder){
             // Keep the damaged file for manual recovery. It may hold records newer
             // than the fallback, and can be the only copy of a newly created hero.
             auto damaged=path;damaged+=".damaged-"+std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
-            std::filesystem::copy_file(path,damaged);
+            std::error_code copy_ec;
+            std::filesystem::copy_file(path,damaged,copy_ec);
+            if(copy_ec)std::fprintf(stderr,"Save: could not preserve damaged profile copy: %s\n",copy_ec.message().c_str());
         }
         std::fprintf(stderr,"Save: restoring heroes from profile.txt.bak.\n");
     }

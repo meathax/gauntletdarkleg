@@ -261,6 +261,7 @@ void fog_scene(uint3 id, bool ms) {
     // Hold the cell's brightest third at the ~67th percentile (12th of 36 samples) so a bright pillar, wall torch or
     // sunlit rim never washes adjacent dark stone in chalky grey while keeping the ambient spatially smooth across geometry.
     float t[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    float3 cols[36];
     uint ng = 0;
     uint2 wmask = uint2(0u, 0u);
     float3 sum = 0.0;
@@ -270,6 +271,7 @@ void fog_scene(uint3 id, bool ms) {
         float3 c;
         if (ms) { Texture2DMS<float4> col = ResourceDescriptorHeap[lf_u2.w]; c = col.Load(q, 0).rgb; }
         else { Texture2D<float4> col = ResourceDescriptorHeap[lf_u2.w]; c = col.Load(int3(q, 0)).rgb; }
+        cols[k] = c;
         const float d_tap = fog_depth(q, ms);
         const float z_tap = d_tap > 0.0 ? screen.z / d_tap : 1e9;
         const bool fg = d_tap > 0.0 && z_tap < lf_cloud.z * 2.1;
@@ -292,10 +294,7 @@ void fog_scene(uint3 id, bool ms) {
         held = sum;                                                  // diagnostic (GDL_SCENE_FOG_ABLATE 32): the plain mean, as before
     } else {
         for (uint k2 = 0; k2 < 36; ++k2) {
-            const int2 q = clamp(int2(base + (float2(k2 % 6u, k2 / 6u) + 0.5) * cell / 6.0), win_lo, win_hi);
-            float3 c;
-            if (ms) { Texture2DMS<float4> col = ResourceDescriptorHeap[lf_u2.w]; c = col.Load(q, 0).rgb; }
-            else { Texture2D<float4> col = ResourceDescriptorHeap[lf_u2.w]; c = col.Load(int3(q, 0)).rgb; }
+            const float3 c = cols[k2];
             const bool fg = k2 < 32u ? ((wmask.x & (1u << k2)) != 0u) : ((wmask.y & (1u << (k2 - 32u))) != 0u);
             const float w = fg ? 1.0 : 0.03;
             const float l = lum(c);
@@ -404,9 +403,9 @@ float3 fog_soft(float3 s, float M) {
 
 // ---------------------------------------------------------------- top-down height splat
 void fog_splat(uint3 id, bool ms) {
-    // every fourth pixel each way, a different one each frame; every pixel when the maps start afresh (a cut, a level load),
-    // so the first frame already knows the whole visible floor
-    int2 px = int2(window.xy) + int2(id.xy);
+    // every fourth pixel each way, a different one each frame; 2x2 stride when the maps start afresh (a cut, a level load),
+    // so the first frame populates the visible floor without a full-resolution cut-frame spike
+    int2 px = int2(window.xy) + int2(id.xy) * 2;
     if (lf.w < 0.5) px = int2(window.xy) + int2(id.xy) * 4 + int2((uint)screen.w & 3u, ((uint)screen.w >> 2) & 3u);
     if (px.x >= (int)window.z - 2 || px.y >= (int)window.w - 2) return;
     float d = fog_depth(px, ms);
@@ -555,16 +554,29 @@ void CSFogMap(uint3 id : SV_DispatchThreadID) {
         RWTexture2D<float4> cand = ResourceDescriptorHeap[lf_u0.y];
         const float4 e0 = src[t];
         if (e0.y < 0.5) { dst[t] = 0.0; return; }
+        static const float2 kFogOp9Off[41] = {
+            float2(-2.0, -2.0), float2(-1.0, -2.0), float2(0.0, -2.0), float2(1.0, -2.0),
+            float2(2.0, -2.0), float2(-2.0, -1.0), float2(-1.0, -1.0), float2(0.0, -1.0),
+            float2(1.0, -1.0), float2(2.0, -1.0), float2(-2.0, 0.0), float2(-1.0, 0.0),
+            float2(0.0, 0.0), float2(1.0, 0.0), float2(2.0, 0.0), float2(-2.0, 1.0),
+            float2(-1.0, 1.0), float2(0.0, 1.0), float2(1.0, 1.0), float2(2.0, 1.0),
+            float2(-2.0, 2.0), float2(-1.0, 2.0), float2(0.0, 2.0), float2(1.0, 2.0),
+            float2(2.0, 2.0), float2(0.62, 0.0), float2(0.92387953, 0.38268343), float2(0.43840620, 0.43840620),
+            float2(0.38268343, 0.92387953), float2(0.0, 0.62), float2(-0.38268343, 0.92387953), float2(-0.43840620, 0.43840620),
+            float2(-0.92387953, 0.38268343), float2(-0.62, 0.0), float2(-0.92387953, -0.38268343), float2(-0.43840620, -0.43840620),
+            float2(-0.38268343, -0.92387953), float2(0.0, -0.62), float2(0.38268343, -0.92387953), float2(0.43840620, -0.43840620),
+            float2(0.92387953, -0.38268343)
+        };
         const float reach = (float)pc.y + 1.0;
+        const float rad_f = (float)pc.y;
         float drop = 0.0, sum = 0.0, wsum = 0.0, seen = 0.0;
         for (int k = 0; k < 41; ++k) {
-            int2 o;
-            if (k < 25) o = int2(k % 5 - 2, k / 5 - 2);
-            else { const float a = (k - 25) * (6.2831853 / 16.0); o = int2(round(float2(cos(a), sin(a)) * ((k & 1) ? 0.62 : 1.0) * (float)pc.y)); }
+            const int2 o = k < 25 ? (int2)kFogOp9Off[k] : (int2)round(kFogOp9Off[k] * rad_f);
             const int2 w = wc + o;
             if (any(w < org) || any(w >= org + N)) continue;
-            const float4 v = src[fog_mod(w, N)];
-            const float dist = length((float2)o), foot = cand[fog_mod(w, N)].w;
+            const int2 q = fog_mod(w, N);
+            const float4 v = src[q];
+            const float dist = length((float2)o), foot = cand[q].w;
             // (without this the mist lay on a fallen log as a flat patch cut out along the log's outline: nothing of it was before what lies behind)
             if (foot != 0.0) drop = max(drop, saturate(1.0 - dist / reach) * smoothstep(0.7, 2.4, e0.x - foot));
             if (v.y < 0.5) continue;
@@ -579,21 +591,28 @@ void CSFogMap(uint3 id : SV_DispatchThreadID) {
     {   // result: blur of the envelope, eased over time; also smooths wall/pillar occupancy and detects steep ledges into b/a
         RWTexture2D<float4> src = ResourceDescriptorHeap[pc.z];
         RWTexture2D<float4> cand = ResourceDescriptorHeap[lf_u0.y];
-        RWTexture2D<float4> wall_acc = ResourceDescriptorHeap[lf_u0.w];
         RWTexture2D<float4> level = ResourceDescriptorHeap[lf_u1.x];
         static const float k5[5] = {1.0, 4.0, 6.0, 4.0, 1.0};
-        static const float k3[3] = {1.0, 2.0, 1.0};
         float2 sv[25];
         float sum = 0.0, wsum = 0.0;
+        float w_occ = 0.0, w_norm = 0.0;
+        float c_low = 1e9;
+        float4 c = float4(0.0, 0.0, 0.0, 0.0);
+        // Single 5x5 pass gathers envelope samples, Gaussian wall/pillar occupancy, and lowest nearby candidate floor together.
         for (int y = -2; y <= 2; ++y) for (int x = -2; x <= 2; ++x) {
             const int idx = (y + 2) * 5 + (x + 2);
             int2 w = wc + int2(x, y);
             if (any(w < org) || any(w >= org + N)) { sv[idx] = float2(0.0, 0.0); continue; }
-            float2 v = src[fog_mod(w, N)].xy;
+            int2 wt_idx = fog_mod(w, N);
+            float kw = k5[x + 2] * k5[y + 2];
+            float2 v = src[wt_idx].xy;
             sv[idx] = v;
-            if (v.y < 0.5) continue;
-            float wt = k5[x + 2] * k5[y + 2];
-            sum += v.x * wt; wsum += wt;
+            if (v.y >= 0.5) { sum += v.x * kw; wsum += kw; }
+            float4 cv = cand[wt_idx];
+            if (x == 0 && y == 0) c = cv;
+            w_occ += cv.z * kw;
+            w_norm += kw;
+            if (cv.y > 0.5) c_low = min(c_low, cv.x);
         }
         float4 prev = entered ? float4(0, 0, 0, 0) : level[t];
         float lvl = prev.y > 1e-3 ? prev.x / prev.y : 0.0, conf = prev.y;
@@ -603,27 +622,17 @@ void CSFogMap(uint3 id : SV_DispatchThreadID) {
             lvl = conf > 0.5 ? lerp(lvl, target, k_lvl) : target;
             conf = 1.0;
         }
-        // 5x5 Gaussian smooth of wall/pillar occupancy + 2-cell steep step/cliff proximity (gives CSFogFlow wide, smooth outward
-        // wall normals so mist naturally curves around pillars, doorways and corners and banks gently up walls)
-        float w_occ = 0.0, w_norm = 0.0, ledge = 0.0;
-        float c_low = 1e9;
-        for (int y = -2; y <= 2; ++y) for (int x = -2; x <= 2; ++x) {
-            int2 w = wc + int2(x, y);
-            if (any(w < org) || any(w >= org + N)) continue;
-            int2 wt_idx = fog_mod(w, N);
-            float kw = k5[x + 2] * k5[y + 2];
-            float4 cv = cand[wt_idx];
-            w_occ += cv.z * kw;
-            w_norm += kw;
-            if (cv.y > 0.5) c_low = min(c_low, cv.x);
-            if ((x != 0 || y != 0) && conf > 0.5) {
+        // 2-cell steep step/cliff proximity from cached 5x5 envelope samples (gives CSFogFlow smooth outward wall normals)
+        float ledge = 0.0;
+        if (conf > 0.5) {
+            for (int y = -2; y <= 2; ++y) for (int x = -2; x <= 2; ++x) {
+                if (x == 0 && y == 0) continue;
                 float2 nv = sv[(y + 2) * 5 + (x + 2)];
                 const float dist_w = (abs(x) <= 1 && abs(y) <= 1) ? 1.0 : 0.55;
                 if (nv.y > 0.5 && nv.x > lvl + 0.85 && nv.x < lvl + 16.0)
                     ledge = max(ledge, saturate((nv.x - lvl - 0.85) * 0.38) * dist_w);
             }
         }
-        float4 c = cand[t];
         // Never let morphological closing pull a real lower floor up onto an adjacent balcony, table or cliff plateau;
         // prefer the cell's own valid floor height so adjacent drop-offs never drag a raised platform's floor downward.
         const float c_ref = c.y > 0.5 ? c.x : c_low;
@@ -647,7 +656,6 @@ void CSFogMap(uint3 id : SV_DispatchThreadID) {
         // needs a floor that was seen, or it hung as a veil on every wall that drops below the heroes' floor)
         const float conf_w = conf > 0.5 ? (c.y > 0.5 ? 1.0 : 0.6) : conf;
         level[t] = float4(lvl * conf_w, conf_w, wall_prox, c.z);
-        wall_acc[t] = float4(0, 0, 0, 0);                        // ready for next frame's CSFogSplat
     }
 }
 
@@ -658,6 +666,10 @@ void CSFogFlow(uint3 id : SV_DispatchThreadID) {
     const int N = (int)lf_map.y;
     if ((int)id.x >= N || (int)id.y >= N) return;
     const int2 t = int2(id.xy);
+    // map_pass(8) reuses kFogScratchB (lf_u0.w / wall_acc) after op 6; clear it here after map_pass(9)
+    // has finished reading it so next frame's CSFogSplat starts from a clean wall accumulator.
+    RWTexture2D<float4> wall_acc = ResourceDescriptorHeap[lf_u0.w];
+    wall_acc[t] = float4(0, 0, 0, 0);
     const int2 org = int2(lf_org.xy), org_prev = int2(lf_org.zw);
     const int2 wc = org + fog_mod(t - org, N);
     const bool entered = lf.w > 0.5 || any(wc != org_prev + fog_mod(t - org_prev, N));
@@ -1087,18 +1099,27 @@ FogCols fog_columns(float2 pix, float zq) {
     const float inv_zq = 1.0 / max(zq, 1e-3);
     FogCols c;
     c.uv_hw = (g + 0.5) * kVolInvMax.xy;
-    bool hw_ok = b.x >= 0 && b.y >= 0 && b.x + 1 < W && b.y + 1 < H;
+    const bool in_interior = b.x >= 0 && b.y >= 0 && b.x + 1 < W && b.y + 1 < H;
+    float4 cd;
+    if (in_interior) {
+        const float4 gd = coldepth.GatherRed(s_clamp, (float2(b) + 1.0) * kVolInvMax.xy);
+        cd = float4(gd.w, gd.z, gd.x, gd.y);
+    } else {
+        cd = float4(
+            coldepth.Load(int3(clamp(b + int2(0, 0), int2(0, 0), int2(W - 1, H - 1)), 0)),
+            coldepth.Load(int3(clamp(b + int2(1, 0), int2(0, 0), int2(W - 1, H - 1)), 0)),
+            coldepth.Load(int3(clamp(b + int2(0, 1), int2(0, 0), int2(W - 1, H - 1)), 0)),
+            coldepth.Load(int3(clamp(b + int2(1, 1), int2(0, 0), int2(W - 1, H - 1)), 0)));
+    }
+    c.hw_ok = in_interior && all(cd >= zq);
     [unroll] for (int k = 0; k < 4; ++k) {
         int2 o = int2(k & 1, k >> 1);
         float w = (o.x ? f.x : 1.0 - f.x) * (o.y ? f.y : 1.0 - f.y);
         int2 q = clamp(b + o, int2(0, 0), int2(W - 1, H - 1));
-        float cd = coldepth.Load(int3(q, 0));
-        hw_ok = hw_ok && (cd >= zq);
-        float r = saturate(max(cd, 1e-3) * inv_zq);
+        float r = saturate(max(cd[k], 1e-3) * inv_zq);
         r *= r; r *= r; r *= r;
         c.q[k] = q; c.w[k] = w * max(r, 0.02);
     }
-    c.hw_ok = hw_ok;
     return c;
 }
 // volume_lookup (rt_volume.hlsl) over those columns (t = precomputed slice coordinate in 0..D)

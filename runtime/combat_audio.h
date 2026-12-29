@@ -201,8 +201,10 @@ struct CombatVoices {
                                    + shim_env * 0.016f * std::sin(tau * f3 * t);
                     const float br = bell_env * (0.046f * std::sin(tau * (f1 * 0.998f) * t) + 0.030f * std::sin(tau * f2 * t))
                                    + shim_env * 0.016f * std::sin(tau * (f3 * 1.004f) * t);
-                    vl = click + thump + bl;
-                    vr = click + thump + br;
+                    // Scaled to match the DCS unity stream so default +9 dB makeup places KillConfirm cleanly in the combat mix
+                    const float tail = std::min(1.f, remaining[i] / 0.010f);
+                    vl = 0.38f * tail * (click + thump + bl);
+                    vr = 0.38f * tail * (click + thump + br);
                     break;
                 }
                 case 11: {                       // SpawnerKill: distinct dark gothic cathedral seal-shatter & resonant bell chord
@@ -224,8 +226,10 @@ struct CombatVoices {
                                    + hi_env * (0.022f * std::sin(tau * 1174.66f * t) + 0.014f * std::sin(tau * 1318.51f * t));
                     const float tr = ch_env * (0.068f * std::sin(tau * 294.40f * t) + 0.050f * std::sin(tau * 440.0f * t) + 0.034f * std::sin(tau * 700.20f * t))
                                    + hi_env * (0.022f * std::sin(tau * 1178.00f * t) + 0.014f * std::sin(tau * 1315.20f * t));
-                    vl = drop + crack + tl;
-                    vr = drop + crack + tr;
+                    // Scaled to match the DCS unity stream so default +9 dB makeup places SpawnerKill cleanly in the combat mix
+                    const float tail = std::min(1.f, remaining[i] / 0.010f);
+                    vl = 0.35f * tail * (drop + crack + tl);
+                    vr = 0.35f * tail * (drop + crack + tr);
                     break;
                 }
                 }

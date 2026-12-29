@@ -48,6 +48,7 @@
         auto* saved = override_pso;
         const bool saved_dirty = soft_depth_dirty;
         unsigned reflected_heroes = 0;
+        BatchTextures batch;
         auto draw = [&](const SceneObject& source, bool hidden) {
             if (!source.lodrec || (hidden ? mirror_visible.count(source.node) : mirror_submitted.count(source.node))) return;
             if (!mirror_intersects(v, source, mirror_y, game_w) || draw_count + 1024 >= kMaxDraws) return;
@@ -98,7 +99,6 @@
                 if (g->mesh_type == 7 && vertex == int32_t(gm.vbase) &&
                     mirror_culled(mirror_bounds(b.center, b.mirror_extent, o.model_view), v)) continue;
                 DrawCB cb = base;
-                BatchTextures batch;
                 batch_textures(ram, f.state, o, g, gm, b, false, cb, batch);
                 const Tex* tex = batch.t0;
                 const auto traits = tex_traits(ram, batch.tid);
@@ -143,7 +143,7 @@
         cmd->RSSetScissorRects(1, &rect);
         cmd->SetGraphicsRoot32BitConstants(7, 1, &mirror_y, 0);
         const D3D12_INDEX_BUFFER_VIEW scene_ib{ib_static->GetGPUVirtualAddress(), UINT(kStaticIb), DXGI_FORMAT_R32_UINT};
-        const auto constants = fx->cb_draw->GetGPUVirtualAddress();
+        const auto constants = fx->cb_draw_base;
         bool hero = false;
         for (; mirror_drawn < mirror_draws.size(); ++mirror_drawn) {
             const auto& d = mirror_draws[mirror_drawn];

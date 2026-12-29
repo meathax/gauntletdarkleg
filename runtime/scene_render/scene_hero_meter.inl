@@ -26,6 +26,9 @@ float4 PSMeter(float4 pos:SV_Position):SV_Target {
     int2 tile=int2(pos.xy)-int2(slot*32,row);
     float4 chest=prm[slot*4];
     if(chest.w<=0.)return 0;
+    float4 bounds=win;
+    float2 pane=prm[slot*4+3].xy;
+    if(pane.y>0.)bounds.xz=pane;
     float3 r=portrait_rect(chest);
     if(tile.y==0) {
         if(tile.x!=0)return 0;
@@ -37,7 +40,7 @@ float4 PSMeter(float4 pos:SV_Position):SV_Target {
             float a=j*2.399963;
             float2 axis=float2(cos(a),sin(a));
             float2 q=r.xy+axis*float2(.48,.62)*r.z*((j&1)?.92:1.25);
-            if(all(q>=win.xy)&&all(q<win.zw)){
+            if(all(q>=bounds.xy)&&all(q<bounds.zw)){
                 int2 p=int2(q);
                 float z=scene_z(p);
                 float3 rgb=read_scene(p);
@@ -46,7 +49,7 @@ float4 PSMeter(float4 pos:SV_Position):SV_Target {
                 sum+=rgb*w;weight+=w;
             }
             float2 body=r.xy+axis*r.z*float2(.119,.235);
-            if(all(body>=win.xy)&&all(body<win.zw))
+            if(all(body>=bounds.xy)&&all(body<bounds.zw))
                 visible+=1.-smoothstep(.28,.54,abs(scene_z(int2(body))-chest.z)/chest.w);
         }
         float3 mean=weight>.1?sum/weight:float3(.16,.16,.19);
@@ -59,7 +62,7 @@ float4 PSMeter(float4 pos:SV_Position):SV_Target {
     }
     float2 offset=(float2(tile.x,tile.y-1)+.5)/32.-.5;
     float2 q=r.xy+offset*1.38*r.z;
-    if(any(q<win.xy)||any(q>=win.zw))return 0;
+    if(any(q<bounds.xy)||any(q>=bounds.zw))return 0;
     int2 p=int2(q);
     float z=scene_z(p);
     float gate=1.-smoothstep(.24,.44,abs(z-chest.z)/chest.w);
@@ -74,7 +77,10 @@ HeroQuad VSVolume(uint id:SV_VertexID,uint slot:SV_InstanceID){
     HeroQuad o;o.slot=slot;
     float4 chest=prm[slot*4];
     float3 r=portrait_rect(float4(chest.xy,max(.001,chest.z),chest.w));
-    o.pos=chest.w>0.?pixel_clip(r.xy+corners[id]*(.74*r.z)):float4(-2,-2,0,1);
+    float2 px=r.xy+corners[id]*(.74*r.z);
+    float2 pane=prm[slot*4+3].xy;
+    if(pane.y>0.)px.x=clamp(px.x,pane.x,pane.y);
+    o.pos=chest.w>0.?pixel_clip(px):float4(-2,-2,0,1);
     return o;
 }
 float4 PSVolume(HeroQuad i):SV_Target {

@@ -11,7 +11,7 @@
 namespace gdl::bestiary {
 // Three regular ranks per bank. The A and B trees use their own throw
 // sequences. Never call EnemyAttackResolve with a player as its owner.
-enum class Style { Cut, Thrust, Crush, Claw, Chill, Venom, Bow, Lob };
+enum class Style { Cut, Thrust, Crush, Claw, Chill, Venom, Drain, Bow, Lob };
 struct Weapon {
     const char* name;
     Style style;
@@ -29,8 +29,8 @@ struct Weapon {
 };
 inline constexpr Weapon weapon(const Form& f) {
     using enum Style;
-    if(f.key[3]=='A')return {"Bow shot",Bow};
-    if(f.key[3]=='B')return {"Bomb toss",Lob};
+    if(f.specialist() && f.shot==Arrow)return {"Bow shot",Bow};
+    if(f.specialist())return {"Bomb toss",Lob};
     constexpr Weapon moves[][3]={
         {{"Axe slash",Cut},{"Twin slash",Cut},{"Heavy cleave",Crush}},
         {{"Blade swipe",Cut},{"Sword slash",Cut},{"Heavy smash",Crush}},
@@ -43,10 +43,18 @@ inline constexpr Weapon weapon(const Form& f) {
         {{"Branch lash",Thrust},{"Thorn sweep",Cut},{"Bough smash",Crush}},
         {{"Frost strike",Chill},{"Frozen pick",Chill},{"Ice cleave",Chill}},
         {{"Poison strike",Venom},{"Toxic slash",Venom},{"Plague fireball",Venom}},
-        {{"Imp swipe",Claw},{"Fiery rake",Claw},{"Hell swipe",Claw}}
+        {{"Imp swipe",Claw},{"Fiery rake",Claw},{"Hell swipe",Claw}},
+        {{"Demon claw",Claw},{"Horned rake",Cut},{"Hellfire",Cut}},
+        {{"Stone fist",Crush},{"Stone fist",Crush},{"Stone fist",Crush}},
+        {{"Talon strike",Claw},{"Serpent bite",Thrust},{"Lion's maw",Crush}},
+        {{"Hell bolt",Cut},{"Hell bolt",Cut},{"Hell bolt",Cut}},
+        {{"Reaping touch",Drain},{"Reaping touch",Drain},{"Reaping touch",Drain}}
     };
     static_assert(std::size(moves)==FamilyCount);
-    return moves[f.family][f.key[3]-'1'];
+    // What the realm made of the golem.
+    if(f.family==Golem && f.key[3]=='5')return {"Molten fist",Crush};
+    if(f.family==Golem && f.key[3]=='7')return {"Ice claws",Chill};
+    return moves[f.family][f.rank()];
 }
 
 // Between two fireballs. A blow with the claws takes the weapon's own time.
@@ -105,7 +113,7 @@ public:
         if(f!=a.form || now<a.last || now-a.last>1.f) {a={f};weapon_pose[i]=0;}
         a.last=now;
         const auto w=weapon(*f);
-        const bool cast=!w.ranged() && now+.5f<charged_[i];
+        const bool cast=!w.ranged() && charged_[i]>0.f && now<=charged_[i];
         const bool normal=cur<=0xe || (cur>=0x17 && cur<0x3d) || (cur>=0x4a && cur<=0x4f);
         const bool fight=req==0x17 || req==0x2f || req==0x38 || req==0x3b || req==0x4a;
         if(cur<=0xe || !normal) {a.active=false;weapon_pose[i]=0;}
@@ -175,7 +183,7 @@ public:
         const unsigned type=f->casts()?2:f->shot==Arrow?0:1;
         const unsigned bank=0x80130c58u+(3*f->kind()+type)*0x34;
         if(!launch) {
-            const float speed=type==0 || (type==2 && f->family==Plague)?25.f:20.f;
+            const float speed=type==2?f->fire_speed():type==0?25.f:20.f;
             if(uint32_t(def)==0x80130a78u+0x34*f->turbo_hero() && r.f32(bank+8)==speed && r.f32(bank+0x10)>0)
                 def=uint64_t(int64_t(int32_t(bank)));
             return;

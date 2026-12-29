@@ -139,33 +139,30 @@ float4 PSGrade(VsOut i) : SV_Target0 {
     // 2. Enhanced world style: black point, depth, per-realm split tone, filmic contrast, rich colour, closing frame
     float gstr = saturate(cfg.x);
     if (gstr > 0.001) {
-        // black point: the level the haze and the flat fill leave in the shadows becomes black (soft, no clipped step)
+        // Bend the toe towards black without erasing low-contrast detail.
+        // Work in luminance until the tint so we only rescale RGB once.
         float bp = ext.y * gstr;
         float l0 = dot(c, float3(0.2126, 0.7152, 0.0722));
-        float l1 = max(l0 - bp, 0.0) / (1.0 - bp);
-        l1 = lerp(l1, l0, smoothstep(0.35, 0.80, l0));              // the lights are not moved
-        float3 g = c * (l1 / max(l0, 1e-4));
-        // depth: the mids and shadows sink (gamma of the luminance), the lights keep their level
-        float gl = dot(g, float3(0.2126, 0.7152, 0.0722));
-        float dl = pow(max(gl, 1e-5), lerp(1.0, ext.x, gstr));
-        g *= dl / max(gl, 1e-4);
+        float l1 = l0 * (1.0 - bp / max(l0 + 2.0 * bp, 1e-5)) / (1.0 - bp);
+        l1 = lerp(l1, l0, smoothstep(0.35, 0.80, l0));
+        float depth = lerp(0.55, 1.0, smoothstep(0.02, 0.30, l0));
+        float lum = pow(max(l1, 1e-5), lerp(1.0, ext.x, gstr * depth));
         // split tone: realm colour in the shadows, the colour of the realm's light in the highlights, neutral mid-anchor
-        float lum = dl;
         float sh_w = 1.0 - smoothstep(0.04, 0.46, lum);
         float hi_w = smoothstep(0.34, 0.86, lum);
         float3 tint = lerp(float3(1.0, 1.0, 1.0), shd.rgb, sh_w * gstr) *
                       lerp(float3(1.0, 1.0, 1.0), hlt.rgb, hi_w * gstr);
         tint /= max(dot(tint, float3(0.2126, 0.7152, 0.0722)), 1e-3);   // a tint changes the colour, not the level
-        g *= tint;
+        float3 g = c * (lum / max(l0, 1e-5)) * tint;
         // filmic S-curve about the mid tones
-        gl = dot(g, float3(0.2126, 0.7152, 0.0722));
+        float gl = dot(g, float3(0.2126, 0.7152, 0.0722));
         float sc = gl * gl * (3.0 - 2.0 * gl);
         float target_l = lerp(gl, sc, shd.w * gstr * smoothstep(0.0, 0.22, gl));   // the toe is not crushed twice (depth already sank it)
         // highlight roll-off above 0.84 so runes, torches and lava keep a coloured core instead of clipping white
         float shoulder = target_l > 0.84 ? (0.84 + (target_l - 0.84) / (1.0 + (target_l - 0.84) * 0.75 * gstr)) : target_l;
         g *= shoulder / max(gl, 1e-4);
         // rich colour: vibrance lifts muted colours (stone, cloth, earth) most, vivid effects least; then the realm's saturation
-        float fl = dot(g, float3(0.2126, 0.7152, 0.0722));
+        float fl = shoulder; // luminance after the roll-off
         float mx = max(g.r, max(g.g, g.b)), mn = min(g.r, min(g.g, g.b));
         float cs = (mx - mn) / max(mx, 1e-4);
         float sat = lerp(1.0, hlt.w, gstr) * (1.0 + ext.z * gstr * (1.0 - cs) * (1.0 - smoothstep(0.70, 0.98, fl)));

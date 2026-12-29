@@ -72,6 +72,10 @@ bool AchievementsScreen::process_event(const SDL_Event &event) {
         }
         return true;
     }
+    if (event.type == SDL_EVENT_GAMEPAD_REMOVED || event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+        stick_held_[0] = stick_held_[1] = false;
+        return false;
+    }
     if (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
         // The left stick steps like the d-pad (once per push); the right stick scrolls freely.
         bool (&held)[2] = stick_held_;   // per screen: a stick still held when the screen closed must not swallow the next push

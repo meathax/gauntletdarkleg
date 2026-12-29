@@ -108,6 +108,7 @@ void request_save(unsigned players) {
     if(players&kRequested)save_state.fetch_or(players&kRequested,std::memory_order_release);
 }
 bool save_busy(){return save_state.load(std::memory_order_acquire)!=0;}
+bool save_returning(){return returning;}
 uint64_t saves_completed(){return completed.load(std::memory_order_acquire);}
 void set_gold_health(bool on,float gold_per_health) {
     gdl_console_gold_health=uint8_t(on&&gold_per_health>0.0f);
@@ -146,9 +147,11 @@ void hold(const Ram &ram,bool hold_free_play,bool hold_continue,bool hide_notifi
         if(!half_health[size_t(p)])continue;
         const uint32_t rec=record(p),state=ram.u32(rec+kState);
         if(state==11u)continue;                                   // not revived yet
+        const float now=ram.f32(rec+kHealth);
+        if(state==4u&&!(now>0.0f))continue;                       // state 4 entered before continue health was written
         half_health[size_t(p)]=false;
         if(state!=4u&&state!=1u)continue;
-        const float half=health_per_purchase(ram)*0.5f,now=ram.f32(rec+kHealth);
+        const float half=health_per_purchase(ram)*0.5f;
         if(now>half){uint32_t v;std::memcpy(&v,&half,4);ram.put32(rec+kHealth,v);free_continues.fetch_add(1);}
     }
     if(hold_continue&&(ram.u32(kGameState)&0xC000u)==0x4000u)
@@ -309,7 +312,7 @@ void heroes_seed(const uint8_t *nvram,size_t size) {
         std::string initials,code;
         for(int k=0;k<3;++k)initials+=char(rec[0x66+k]);
         // A code made while two or more passports were in use has its first character moved up by 0x11 (passport.h).
-        for(int k=0;k<3;++k){char c=char(rec[0x69+k]);if(c>'9')c=char(c-0x11);code+=c;}
+        for(int k=0;k<3;++k){char c=char(rec[0x69+k]);if(k==0&&c>'9')c=char(c-0x11);code+=c;}
         changed=note_locked(initials,code,0)||changed;   // last use 0: below every hero used on this PC
     }
     if(changed)heroes_write_locked();

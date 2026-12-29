@@ -130,12 +130,14 @@ bool hero_held_source(const GuestRam& ram,const SceneObject& o,const Mesh& mesh,
     const auto& h=heroes[item.player_idx];
     if(h.ready){
         if(item.kind==kHeldBombFuse&&h.asset->fuse&&(h.present&(1ull<<h.asset->held))){
-            auto center=hero_point(h,h.asset->fuse);
+            const auto* hands=hero_view(h);
+            auto center=hands?hands->fuse:hero_fuse(h);
             float p[]={center.x,center.y,center.z};
             mat_xform(view.view_matrix,p,pos);
             span=.68f;
-            rgb[0]=1;rgb[1]=.49f;rgb[2]=.095f;
-            return true;
+            const float lit=hands?hands->out.lit:1.f;
+            rgb[0]=lit;rgb[1]=.49f*lit;rgb[2]=.095f*lit;
+            return lit>.01f;
         }
         const bool orb=h.spell_node&&h.spell_node==o.node;
         const bool wand=item.kind==kHeldMagicStaff&&h.focus_time>=0&&

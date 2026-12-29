@@ -40,7 +40,9 @@ public:
     // Called once at boot. Reject unknown formats without overwriting them.
     bool load(std::istream& input) {
         std::string header,key;
-        if(!std::getline(input,header) || header!="GDL_BESTIARY 1")return false;
+        if(!std::getline(input,header))return false;
+        if(!header.empty()&&header.back()=='\r')header.pop_back();
+        if(header!="GDL_BESTIARY 1")return false;
         struct Values {bool pin=false;unsigned kills=0,turbos=0;};
         std::array<Values,count> loaded{};
         std::array<bool,count> seen{};

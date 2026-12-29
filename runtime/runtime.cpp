@@ -2016,7 +2016,8 @@ static constexpr auto player_hook_sites=[] {
     namespace P=gdl::profile_play;
     namespace G=gdl::console;
     namespace E=gdl::enemy_contact;
-    std::array<bool,1024> sites{};
+    std::array<uint8_t,1024> sites{};   // 1: something runs before the instruction, 2: only after it
+    for(uint32_t pc:{0x80019A74u,0x8006F820u})sites[player_hook_index(pc)]=2;   // step_hooked's analog movement
     for(uint32_t pc:{
         C::kChoiceClamp,C::kTurboTestA,C::kTurboTestB,C::kCompareChoice,C::kStoreCharacter,
         C::kPlayerLoadModel,C::kHudBtmbkSprintf,C::kStatsNameCall,C::kStatsNameReturn,C::kDrawStringTextDraw,
@@ -2030,8 +2031,9 @@ static constexpr auto player_hook_sites=[] {
         0x800668C8u,0x8008C1A4u,0x8008D538u,0x80027220u,0x8008C2C0u,0x8008C738u,0x8008C754u,
         E::kCreatureRadiusMulPc,E::kCreatureInsideCmpPc,E::kCreatureStopBranchPc,
         E::kCreatureAfterStopPc,E::kCritterStopZeroPc,E::kCritterAfterStopPc,
-        0x800312F0u,0x800352E0u,0x800340D4u,0x800323CCu,0x800324C4u // gdl_step_predecoded's own (hook_restarts)
-    })sites[player_hook_index(pc)]=true;
+        0x800312F0u,0x800352E0u,0x800340D4u,0x800323CCu,0x800324C4u, // gdl_step_predecoded's own (hook_restarts)
+        0x800288D0u // splitscreen.cpp kFoeNear: run twice, it takes its own answer for the camera's
+    })sites[player_hook_index(pc)]=1;
     return sites;
 }();
 // An interrupt taken at a hooked instruction restarts that instruction after the handler, and its hook with it: a
@@ -2069,30 +2071,33 @@ static void player_instruction_hooks(gdl::Machine &m,recomp_context *ctx,uint32_
         const C::Ram ram{m.ram.data(),m.ram.size()};
         const auto address=pc&~0x20000000u;
         if(address==C::kPlayerUpdate && raw==C::kPlayerUpdateFirst) {
-            auto call=party.update(ram,ctx->r31);
-            const bool trace=gdl::bestiary::trace();
-            if(trace) {
-                static std::array<unsigned,4> previous{};
-                for(unsigned i=0;i<4;++i) {
-                    if(!party.current(i,true) && !party.current(i) && !(call.target && (call.a0==i || call.a0==C::record(i))))continue;
-                    const unsigned p=C::record(i);
-                    const unsigned action=ram.u32(p+0x228);
-                    if(previous[i]==action && !call.target)continue;
-                    previous[i]=action;
-                    std::fprintf(stderr,"Bestiary P%u call=%08x hero=%u kind=%u action=%02x t=%.3f rage=%.1f hp=%.1f xyz=%.1f,%.1f,%.1f\n",
-                        i+1,call.target,ram.u32(p+8),ram.u32(p+4),action,ram.f32(0x8021cf58),ram.f32(p+0x75c),
-                        ram.f32(p+0x758),ram.f32(p+0x34),ram.f32(p+0x38),ram.f32(p+0x3c));
+            // Do not clobber ctx->r31 or double-tick Bestiary while console Save Now owns the PlayerUpdate return trampoline.
+            if(!C::save_returning()) {
+                auto call=party.update(ram,ctx->r31);
+                const bool trace=gdl::bestiary::trace();
+                if(trace) {
+                    static std::array<unsigned,4> previous{};
+                    for(unsigned i=0;i<4;++i) {
+                        if(!party.current(i,true) && !party.current(i) && !(call.target && (call.a0==i || call.a0==C::record(i))))continue;
+                        const unsigned p=C::record(i);
+                        const unsigned action=ram.u32(p+0x228);
+                        if(previous[i]==action && !call.target)continue;
+                        previous[i]=action;
+                        std::fprintf(stderr,"Bestiary P%u call=%08x hero=%u kind=%u action=%02x t=%.3f rage=%.1f hp=%.1f xyz=%.1f,%.1f,%.1f\n",
+                            i+1,call.target,ram.u32(p+8),ram.u32(p+4),action,ram.f32(0x8021cf58),ram.f32(p+0x75c),
+                            ram.f32(p+0x758),ram.f32(p+0x34),ram.f32(p+0x38),ram.f32(p+0x3c));
+                    }
                 }
+                if(call.target) {
+                    ctx->r4=uint64_t(int64_t(int32_t(call.a0)));
+                    ctx->r5=uint64_t(int64_t(int32_t(call.a1)));
+                    ctx->r31=uint64_t(int64_t(int32_t(pc)));
+                    gdl_transfer(ctx,call.target);
+                }
+                gdl::bestiary::abilities.tick(ram);
+                gdl::bestiary::lab.clock(double(ctx->cycles)/250000000.);
+                gdl::bestiary::lab.frame(ram);
             }
-            if(call.target) {
-                ctx->r4=uint64_t(int64_t(int32_t(call.a0)));
-                ctx->r5=uint64_t(int64_t(int32_t(call.a1)));
-                ctx->r31=uint64_t(int64_t(int32_t(pc)));
-                gdl_transfer(ctx,call.target);
-            }
-            gdl::bestiary::abilities.tick(ram);
-            gdl::bestiary::lab.clock(double(ctx->cycles)/250000000.);
-            gdl::bestiary::lab.frame(ram);
         } else if(address==0x8008C1A4u && raw==0x27BDFF08u) {
             gdl::bestiary::abilities.shot(ram,uint32_t(ctx->r4),uint32_t(ctx->r29));
             gdl::bestiary::weapons.projectile(ram,uint32_t(ctx->r4),uint32_t(ctx->r29),ctx->r7);
@@ -2142,11 +2147,13 @@ static void player_instruction_hooks(gdl::Machine &m,recomp_context *ctx,uint32_
     if(__builtin_expect(raw==gdl::code_characters::kJalDrawStringText||raw==gdl::code_characters::kLwRaStats||raw==gdl::code_characters::kJalTextDraw,0))
         code_characters_name_step(m,ctx,pc,raw);
     // Named heroes: entry fill, names, time limits (runtime/profile_play.h).
-    if(__builtin_expect(gdl_profile_hooks!=0,0))
+    if(__builtin_expect((gdl_profile_hooks|gdl_profile_no_timers)!=0,0))
         gdl::profile_play::step(ctx,{m.ram.data(),m.ram.size()},pc,raw);
     // Console play: save injection at PlayerUpdate's entry, gold-priced health, hidden help scrolls (runtime/console_play.h).
-    if(__builtin_expect((gdl_console_save_armed|gdl_console_gold_health|gdl_console_hide_notifications)!=0,0))
-        gdl::console::step(ctx,{m.ram.data(),m.ram.size()},pc,raw);
+    if(__builtin_expect((gdl_console_save_armed|gdl_console_gold_health|gdl_console_hide_notifications)!=0,0)) {
+        if(!gdl::bestiary::party.busy()||(pc&~0x20000000u)!=gdl::console::kPlayerUpdate)
+            gdl::console::step(ctx,{m.ram.data(),m.ram.size()},pc,raw);
+    }
     // Forgiving enemy/critter movement contact and tangential sliding (runtime/enemy_contact.h).
     if(__builtin_expect(gdl_enemy_contact!=0,0))
         gdl::enemy_contact::step(g_enemy_contact_state,ctx,m.ram.data(),m.ram.size(),pc,raw);
@@ -2157,7 +2164,13 @@ void gdl_enemy_contact_reset(void){g_enemy_contact_state.reset();}
 void gdl_step(recomp_context *ctx,uint32_t pc,uint32_t raw) {
     gdl_step_predecoded(ctx,pc,raw,GDL_INSTRUCTION_METADATA(raw));
 }
-void gdl_step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t metadata) {
+}
+// The instructions something of ours is tied to (player_hook_sites, collisions included), and every instruction
+// while split screen or a companion's camera needs to see them all.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void step_hooked(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t metadata) {
     auto &m=machine(ctx);
     if(m.refusal_stats&&m.quiet_state.fast_refusals!=m.refusals_seen) {
         // A refused block entry runs its hooked companion, whose first hook is
@@ -2170,7 +2183,7 @@ void gdl_step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t m
             (status&0x18u)?5u:(!ctx->pending_cycles&&(status&7u)==1u&&(uint32_t(ctx->cp0[13])&status&0xff00u))?6u:1u;
         ++m.refusal_reasons[reason];
     }
-    if(__builtin_expect(player_hook_sites[player_hook_index(pc)],0)) {
+    if(player_hook_sites[player_hook_index(pc)]&1u) {
         if(hook_restarts(m,ctx,pc)) {step_predecoded<false>(ctx,pc,raw,metadata);return;} // takes the interrupt
         player_instruction_hooks(m,ctx,pc,raw);
     }
@@ -2264,6 +2277,14 @@ void gdl_step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t m
             gdl::bestiary::weapons.animate({m.ram.data(),m.ram.size()},uint32_t(ctx->r4));
         gdl::apply_analog_locomotion_anim(m.ram.data(),m.ram.size(),uint32_t(ctx->r4));
     }
+}
+extern "C" {
+void gdl_step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t metadata) {
+    auto &m=machine(ctx);
+    // One test for every feature that hooks instructions: nearly all have none.
+    if(__builtin_expect(player_hook_sites[player_hook_index(pc)]||m.refusal_stats||
+                        (gdl_splitscreen|gdl_companion_camera|gdl_companion_sight)!=0,0)) {step_hooked(ctx,pc,raw,metadata);return;}
+    if(!try_quiet_instruction_hook(m,ctx,pc,raw,metadata))step_predecoded<false>(ctx,pc,raw,metadata);
 }
 void gdl_step_idle_loop(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t metadata) {
     step_predecoded<true>(ctx,pc,raw,metadata);

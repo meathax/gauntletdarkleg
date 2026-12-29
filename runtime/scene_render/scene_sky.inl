@@ -73,9 +73,22 @@
     }
 
     // frame start (context ctx_index has finished its previous frame): read the table that frame measured
-    void sky_begin_frame() {
+    void sky_reset_level() {
+        if (sky) sky->reset_history();
+        sky_table_valid = sky_key_valid = false;
+        sky_ms = 0.0;
+    }
+
+    void sky_begin_frame(const GuestRam& ram, const SceneFrame& f) {
         sky_done = false; sky_ready = false; sky_env_read = false;
         if (!sky) return;
+        // Reject stale readbacks before environment lighting samples the
+        // table, even if the game changed levels without a cache flush.
+        if (opt.three_d && !f.objects.empty()) {
+            const uint32_t key = ram.u32(0x8021CBE8u) * 31u + f.state.game_state * 7u + static_cast<uint32_t>(sky_realm_of(ram, f) + 1);
+            if (sky_key_valid && key != sky_key) sky_reset_level();
+            sky_key = key; sky_key_valid = true;
+        }
         double ms = 0.0;
         float t[SkyPass::kLutEntries][4];
         if (sky->read_back(ctx_index, t, ms)) {
@@ -122,12 +135,6 @@
         if (!sky) return;
         stats.sky_ms = sky_ms;
         if (!opt.three_d || f.objects.empty()) return;
-        {   // level change (level id, realm, game state): the measured table belongs to the old level, replace it outright (was: kept for
-            // a few frames of blending, and tables of frames still in flight came back after it)
-            const uint32_t key = ram.u32(0x8021CBE8u) * 31u + f.state.game_state * 7u + static_cast<uint32_t>(sky_realm_of(ram, f) + 1);
-            if (sky_key_valid && key != sky_key) { sky->reset_history(); sky_table_valid = false; }
-            sky_key = key; sky_key_valid = true;
-        }
         gdl::rt::VolumeParams q;
         volume_extras(q, ram, f, prev, v);
         SkyFrame& s = sky_frame;
@@ -187,6 +194,21 @@
         }
         static const float panorama = std::getenv("GDL_SCENE_SKY_PANORAMA") ? static_cast<float>(std::atof(std::getenv("GDL_SCENE_SKY_PANORAMA"))) : 0.0f;
         s.panorama = panorama;
+        {   // conservative upper bound on drawn opaque geometry distance so enclosed scenes within haze/backdrop reach skip the 4K copy
+            float max_d = 0.0f;
+            bool bounds_ok = f.polys.empty() && !f.objects.empty();
+            if (bounds_ok) {
+                for (const SceneObject& o : f.objects) {
+                    if (!(o.radius > 0.0f) || !std::isfinite(o.radius) || o.has_scale ||
+                        !std::isfinite(o.model_view[9] + o.model_view[10] + o.model_view[11])) {
+                        bounds_ok = false; break;
+                    }
+                    const float d = std::sqrt(o.model_view[9] * o.model_view[9] + o.model_view[10] * o.model_view[10] + o.model_view[11] * o.model_view[11]) + o.radius;
+                    if (d > max_d) max_d = d;
+                }
+            }
+            s.max_dist = bounds_ok ? max_d : 0.0f;
+        }
         static const bool debug = std::getenv("GDL_SCENE_SKY_DEBUG") != nullptr;
         if (debug) std::fprintf(stderr, "sky: realm %d focus %.1f (median %.1f) floor %s %.2f camera y %.2f\n", s.realm, focus, q.ref_depth,
                                 s.has_floor ? "yes" : "no", s.floor_y, s.view_to_world[7]);
@@ -216,8 +238,9 @@
     void sky_aerial_apply(const ViewState& v, const D3D12_VIEWPORT& vp, const D3D12_CPU_DESCRIPTOR_HANDLE* targets, const D3D12_CPU_DESCRIPTOR_HANDLE& dsv) {
         if (sky_done) return;
         sky_done = true;
-        if (!sky_ready) return;
-        copy_destination_for_read(1);                    // every read is clamped to the window (sky_prepare)
+        if (!sky_ready || !sky->wants_aerial()) return;
+        const bool need_copy = sky->needs_colour_copy();
+        if (need_copy) copy_destination_for_read(1);     // every read is clamped to the window (sky_prepare)
         const bool use_dsv = sky->uses_depth_test();
         const D3D12_RESOURCE_STATES read_st = (use_dsv ? D3D12_RESOURCE_STATE_DEPTH_READ : D3D12_RESOURCE_STATE_COMMON) |
                                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -228,7 +251,7 @@
         cmd->OMSetRenderTargets(1, &c, FALSE, use_dsv ? &dsv_ro : nullptr);
         cmd->RSSetViewports(1, &vp);
         set_scissor(true, v);
-        sky->aerial(cmd.get(), ctx_index, srv_heap.get(), srv_gpu(kSrvDst), srv_gpu(kSrvDepth));
+        sky->aerial(cmd.get(), ctx_index, srv_heap.get(), srv_gpu(need_copy ? kSrvDst : kSrvWhite), srv_gpu(kSrvDepth));
         D3D12_RESOURCE_BARRIER back = db;
         std::swap(back.Transition.StateBefore, back.Transition.StateAfter);
         cmd->ResourceBarrier(1, &back);

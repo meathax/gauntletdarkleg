@@ -41,7 +41,7 @@ struct Label { const char* key; const char* text; };
 constexpr Label kThreads[] = {
     {"simulation", "Game simulation"}, {"render", "Render thread"}, {"window_ui", "Window, input, menus"}, {"scene_prepare", "Scene preparation"},
     {"scene_release", "Scene clean-up"}, {"texture_builders", "Texture builders"}, {"texture_cache", "Texture cache"}, {"arcade_renderer", "Arcade renderer"},
-    {"raster_workers", "Arcade raster"}, {"hero_animation", "Hero cloth, animation"}, {"sound_board", "Sound board"}, {"sound_streams", "Music streaming"},
+    {"raster_workers", "Arcade raster"}, {"hero_animation", "Hero cloth, animation"}, {"sound_board", "Sound board"}, {"sound_streams", "Music streaming"}, {"music", "Music remaster"},
     {"audio", "Audio output"}, {"hud_textures", "HD HUD textures"}, {"movies", "Movies"}, {"post_loader", "CRT shader loader"}, {"save_writer", "Save writer"},
     {"network", "Network"}, {"achievements", "Achievements"}, {"perf_sampler", "This overlay"},
 };

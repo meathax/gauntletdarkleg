@@ -71,7 +71,13 @@ struct ScreenTransition {
             target_state = state == kStart ? kPlay : state;
             start_at = now;
             start_shown_b = gpu::picture::shown_b.load(std::memory_order_acquire);
-            if (phase == Idle || phase == FadeIn) {
+            // The presenter copy excludes the 3D select overlay and exposes the
+            // original portraits. Cover immediately, even on the SDL path.
+            if (from == 0x400A) {
+                hold_id = 0;
+                alpha = 1;
+                phase = Hold;
+            } else if (phase == Idle || phase == FadeIn) {
                 if (phase == Idle) {
                     hold_id = gpu::picture::request_hold();
                     began = now;

@@ -63,13 +63,22 @@ bool within(const fs::path& child,const fs::path& directory) {
 }
 bool aliases_directory_file(const fs::path& target,const fs::path& directory) {
     if(!exists_checked(target)||!exists_checked(directory))return false;
+    std::error_code dir_ec;
+    if(!fs::is_directory(directory,dir_ec)||dir_ec)return false;
     // A hard link outside ROMs can name a file stored inside ROMs. Canonical
     // path comparisons cannot detect that; compare file identities as well.
     // Do not follow directory symlinks (which could create traversal cycles).
+    const auto target_norm=normalized(target);
     std::error_code ec;fs::recursive_directory_iterator entry(directory,ec),end;
     if(ec)throw path_error("cannot inspect protected directory ("+ec.message()+")",directory);
     while(entry!=end) {
-        if(fs::is_regular_file(entry->symlink_status(ec))&&same_file(target,entry->path()))return true;
+        if(fs::is_regular_file(entry->symlink_status(ec))) {
+            if(path_equal(target_norm,normalized(entry->path())))return true;
+            std::error_code eq_ec;
+            const bool same=fs::equivalent(target,entry->path(),eq_ec);
+            if(eq_ec)throw path_error("cannot compare file identity ("+eq_ec.message()+")",target);
+            if(same)return true;
+        }
         if(ec)throw path_error("cannot inspect protected file ("+ec.message()+")",entry->path());
         entry.increment(ec);
         if(ec)throw path_error("cannot inspect protected directory ("+ec.message()+")",directory);
@@ -99,6 +108,8 @@ void OutputPathGuard::add_output(fs::path path,std::string role) {
 void OutputPathGuard::protect_directory(fs::path path,std::string role) {
     require_role(role);
     if(path.empty())throw std::invalid_argument("protected directory path must not be empty");
+    const auto norm=normalized(path);
+    for(const auto& existing:directories_)if(path_equal(normalized(existing.path),norm))return;
     directories_.push_back({std::move(path),std::move(role),false});
 }
 void OutputPathGuard::validate_against_inputs(const fs::path& path,const std::string& role) const {

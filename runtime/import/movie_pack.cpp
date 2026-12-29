@@ -97,6 +97,14 @@ bool PackReader::decode_rgba(unsigned index,uint8_t *rgba,size_t stride){
     return WebPDecodeRGBAInto(scratch_.data(),scratch_.size(),rgba,stride*size_t(h),int(stride))!=nullptr;
 }
 bool PackReader::decode_rgb(unsigned index,std::vector<uint8_t> &rgb){
+    if(av1()){
+        std::vector<uint8_t> rgba(size_t(header_.width)*size_t(header_.height)*4);
+        if(!decode_av1(index,rgba.data(),size_t(header_.width)*4))return false;
+        const size_t pixels=size_t(header_.width)*size_t(header_.height);
+        rgb.resize(pixels*3);
+        for(size_t i=0;i<pixels;++i){rgb[i*3]=rgba[i*4];rgb[i*3+1]=rgba[i*4+1];rgb[i*3+2]=rgba[i*4+2];}
+        return true;
+    }
     if(!read(index,scratch_))return false;
     int w=0,h=0;
     if(!WebPGetInfo(scratch_.data(),scratch_.size(),&w,&h))return false;
@@ -160,12 +168,19 @@ bool PackReader::decode_av1(unsigned index,uint8_t *rgba,size_t stride){
         dav1d_flush(c);next_=int(kf);sent_=kf;
     }
     for(int idle=0;;){
+        bool progress=false;
         if(!pending.sz&&sent_<header_.frames){
             if(!read(sent_,scratch_))return fail();
             uint8_t *buf=dav1d_data_create(&pending,scratch_.size());if(!buf)return fail();
             std::memcpy(buf,scratch_.data(),scratch_.size());++sent_;
+            progress=true;
         }
-        if(pending.sz){const int r=dav1d_send_data(c,&pending);if(r<0&&r!=DAV1D_ERR(EAGAIN))return fail();}
+        if(pending.sz){
+            const size_t before=pending.sz;
+            const int r=dav1d_send_data(c,&pending);
+            if(r<0&&r!=DAV1D_ERR(EAGAIN))return fail();
+            if(pending.sz<before)progress=true;
+        }
         Dav1dPicture pic{};
         const int g=dav1d_get_picture(c,&pic);
         if(g==0){
@@ -180,8 +195,9 @@ bool PackReader::decode_av1(unsigned index,uint8_t *rgba,size_t stride){
             continue;
         }
         if(g!=DAV1D_ERR(EAGAIN))return fail();
-        // nothing out yet: more data goes in on the next turn; with everything sent, a few empty calls drain the rest
-        if(!pending.sz&&sent_>=header_.frames&&++idle>64)return fail();
+        // nothing out yet: bound stalled iterations even when dav1d_send_data also returns EAGAIN on damaged input
+        if(progress)idle=0;
+        else if(++idle>64)return fail();
     }
 }
 #else

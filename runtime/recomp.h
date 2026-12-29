@@ -390,7 +390,7 @@ static inline __attribute__((always_inline)) int gdl_block_enter(recomp_context 
  * branch's own delay slot (pc == previous_pc + 4); after a not-taken
  * branch-likely the flag is set but the next instruction is pc + 8, which the
  * hook treats exactly like an ordinary instruction and then clears the flag. */
-static inline __attribute__((always_inline)) int gdl_block_enter2(recomp_context *ctx, const uint8_t *rdram,
+static inline __attribute__((always_inline)) int gdl_block_enter_checked_state(recomp_context *ctx, const uint8_t *rdram,
         uint32_t first_pc, uint32_t first_raw, uint32_t count, uint32_t prefix,
         uint32_t last_cost, uint32_t last_pc, uint32_t last_raw) {
     gdl_quiet_state *const q = ctx->quiet;
@@ -417,13 +417,13 @@ static inline __attribute__((always_inline)) int gdl_block_enter2(recomp_context
  * common case: with an instruction pending and none of the rarely set state
  * (previous_was_branch, LL bit, non-kernel mode) the decision is four
  * compare-and-branch pairs; everything else, including every refusal, is
- * decided by gdl_block_enter2 itself out of line. The four state bytes
+ * decided by the shared state check out of line. The four state bytes
  * in_delay_slot, previous_was_branch, llbit, timer_irq are adjacent, so the
  * middle two are tested with one load. */
 static __attribute__((noinline, cold)) int gdl_block_enter_rare(recomp_context *ctx, const uint8_t *rdram,
         uint32_t first_pc, uint32_t first_raw, uint32_t count, uint32_t prefix,
         uint32_t last_cost, uint32_t last_pc, uint32_t last_raw) {
-    return gdl_block_enter2(ctx, rdram, first_pc, first_raw, count, prefix, last_cost, last_pc, last_raw);
+    return gdl_block_enter_checked_state(ctx, rdram, first_pc, first_raw, count, prefix, last_cost, last_pc, last_raw);
 }
 #ifdef __cplusplus
 static_assert(offsetof(recomp_context, previous_was_branch) == offsetof(recomp_context, in_delay_slot) + 1 &&
@@ -531,6 +531,14 @@ static inline __attribute__((always_inline)) int gdl_block_hooked(uint32_t first
         if (profile_block == 2 && gdl_profile_no_timers) return 1;
     }
     return 0;
+}
+/* Older translations call enter2 directly. They need the same instruction
+ * hooks as enter3 even when the entire block fits in a quiet interval. */
+static inline __attribute__((always_inline)) int gdl_block_enter2(recomp_context *ctx, const uint8_t *rdram,
+        uint32_t first_pc, uint32_t first_raw, uint32_t count, uint32_t prefix,
+        uint32_t last_cost, uint32_t last_pc, uint32_t last_raw) {
+    if (gdl_block_hooked(first_pc)) return 0;
+    return gdl_block_enter_checked_state(ctx, rdram, first_pc, first_raw, count, prefix, last_cost, last_pc, last_raw);
 }
 static inline __attribute__((always_inline)) int gdl_block_enter3(recomp_context *ctx, const uint8_t *rdram,
         uint32_t first_pc, uint32_t first_raw, uint32_t count, uint32_t prefix,

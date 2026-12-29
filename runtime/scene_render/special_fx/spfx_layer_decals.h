@@ -147,6 +147,9 @@ public:
     void prepare(const SpfxFrame& f, const SpfxView& v) override {
         float dt = f.dt;
         if (!(dt > 0.0f) && test_dt() > 0.0f) dt = test_dt();
+        // game time jumped (level load, restart): the old marks do not belong to this floor (as the magic and turbo layers)
+        if (last_gtime_ > -1e8f && (f.game_time < last_gtime_ - 0.5f || f.game_time - last_gtime_ > 2.0f)) { live_.clear(); born_.clear(); }
+        last_gtime_ = f.game_time;
         time_ += dt;
         ++frames_;
         // GDL_SPFX_TEST_REBURST=s (stress benches): every s seconds the frame's effects count as newly born again
@@ -296,6 +299,7 @@ private:
     uint64_t frames_ = 0;
     DecalCB cb_{};
     std::vector<Live> live_;
+    float last_gtime_ = -1e9f;
     std::vector<DecalGpu> gpu_;
     std::unordered_map<uint64_t, uint64_t> born_;
     std::set<std::string> warned_;

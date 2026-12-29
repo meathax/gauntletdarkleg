@@ -68,7 +68,7 @@ void stems_poll(const uint8_t *ram, size_t size) {
     const bool loading = r.u32(kGsLoading) != 0;
     const bool valid = !loading && root >= 0x80000000u && banks > 0 && banks < 256 && r.ok(bank_arr, size_t(banks) * 0x2C) &&
                        r.ok(snd_arr, 0x1C);
-    if (!valid) { dcs_stem_routes.armed.store(false, std::memory_order_relaxed); return; }
+    if (!valid) { dcs_stem_routes.armed.store(false, std::memory_order_release); return; }
     uint64_t sig = 1469598103934665603ull ^ root ^ (uint64_t(uint32_t(banks)) << 32);
     for (int32_t b = 0; b < banks; ++b) {
         const uint32_t bank = bank_arr + uint32_t(b) * 0x2C;
@@ -101,13 +101,14 @@ void stems_poll(const uint8_t *ram, size_t size) {
         signature = sig;
         published = true;
     }
-    dcs_stem_routes.armed.store(true, std::memory_order_relaxed);
+    dcs_stem_routes.armed.store(true, std::memory_order_release);
 }
 
 DcsStemFilter::VoiceOwner DcsStemFilter::class_of_index(unsigned index) const {
-    if (!dcs_stem_routes.armed.load(std::memory_order_relaxed)) return VoiceOwner::Other;
-    if (dcs_stem_routes.is_music(index)) return VoiceOwner::Music;
-    if (dcs_stem_routes.is_voice(index)) return VoiceOwner::Voice;
+    if (!dcs_stem_routes.armed.load(std::memory_order_acquire)) return VoiceOwner::Other;
+    const auto &bank = dcs_stem_routes.current();
+    if (bank.is_music(index)) return VoiceOwner::Music;
+    if (bank.is_voice(index)) return VoiceOwner::Voice;
     return VoiceOwner::Other;
 }
 
@@ -123,7 +124,9 @@ uint16_t DcsStemFilter::feed(uint16_t w, bool active) {
             synced_ = true;
         }
         if (len == 0) {
-            synced_ = false; dcs_stem_stats.unsynced.fetch_add(1, std::memory_order_relaxed);
+            synced_ = false;
+            if (tracker_) return w;
+            dcs_stem_stats.unsynced.fetch_add(1, std::memory_order_relaxed);
             if (role_ == StemRole::Identity) if (FILE *f = cmd_log()) { std::fprintf(f, "%llu U %04x\n", (unsigned long long)dcs_stem_clock.load(std::memory_order_relaxed), w); std::fflush(f); }
             return w;
         }
@@ -133,14 +136,18 @@ uint16_t DcsStemFilter::feed(uint16_t w, bool active) {
         play_ = w < 0x1000u;
         allowed_ = play_ ? allows_index(w) : true;
         if (play_) pending_.push(uint8_t(1u | (unsigned(class_of_index(w)) << 1)));   // only plays are answered in the normal command mode
+        if (tracker_) return w;
         if (role_ == StemRole::Identity) if (FILE *f = cmd_log()) { std::fprintf(f, "%llu C %04x len %u\n", (unsigned long long)dcs_stem_clock.load(std::memory_order_relaxed), w, len); std::fflush(f); }
         if (play_) {
             dcs_stem_stats.plays.fetch_add(1, std::memory_order_relaxed);
-            if (role_ == StemRole::Voice && dcs_stem_routes.armed.load(std::memory_order_relaxed) && dcs_stem_routes.is_voice(w)) {
-                dcs_stem_stats.voice_plays.fetch_add(1, std::memory_order_relaxed);
-                if (dcs_stem_routes.is_narrator(w)) {
-                    ++narrator_plays_;
-                    dcs_stem_stats.narrator_plays.fetch_add(1, std::memory_order_relaxed);
+            if (role_ == StemRole::Voice && dcs_stem_routes.armed.load(std::memory_order_acquire)) {
+                const auto &bank = dcs_stem_routes.current();
+                if (bank.is_voice(w)) {
+                    dcs_stem_stats.voice_plays.fetch_add(1, std::memory_order_relaxed);
+                    if (bank.is_narrator(w)) {
+                        ++narrator_plays_;
+                        dcs_stem_stats.narrator_plays.fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
             }
         }
@@ -148,28 +155,35 @@ uint16_t DcsStemFilter::feed(uint16_t w, bool active) {
     }
     --remaining_;
     const unsigned arg = argument_++;
+    if (tracker_) return w;
     if (role_ == StemRole::Identity) { if (FILE *f = cmd_log()) std::fprintf(f, "  a%u %04x\n", arg, w); return w; }
     if (play_ && arg == 0 && !allowed_) {
         dcs_stem_stats.muted.fetch_add(1, std::memory_order_relaxed);
-        return uint16_t((w & 0x00FFu) | kMuteVolume);   // near-silent, a4 unchanged (volume 0 would change the board's behaviour, see dcs_stems.h)
+        return (w >> 8) ? uint16_t((w & 0x00FFu) | kMuteVolume) : w;   // near-silent, a4 unchanged (preserve intentional volume 0)
     }
     if (command_ == 0x55ABu && arg == 0) {   // voice volume: (voice mask << 8) | volume
         dcs_stem_stats.volume_cmds.fetch_add(1, std::memory_order_relaxed);
-        if ((((w >> 8) & 0x7Fu) & wanted_mask()) == 0) { dcs_stem_stats.volume_muted.fetch_add(1, std::memory_order_relaxed); return uint16_t((w & 0xFF00u) | 1u); }
+        if ((((w >> 8) & 0x7Fu) & wanted_mask()) == 0) {
+            dcs_stem_stats.volume_muted.fetch_add(1, std::memory_order_relaxed);
+            return (w & 0xFFu) ? uint16_t((w & 0xFF00u) | 1u) : w;
+        }
         return w;
     }
     if (command_ == 0x55B3u && arg == 0) {   // stream start: volume
         dcs_stem_stats.stream_starts.fetch_add(1, std::memory_order_relaxed);
-        if (role_ != StemRole::Music) { dcs_stem_stats.stream_muted.fetch_add(1, std::memory_order_relaxed); return 1u; }
+        if (role_ != StemRole::Music) {
+            dcs_stem_stats.stream_muted.fetch_add(1, std::memory_order_relaxed);
+            return (w & 0xFFu) ? 1u : w;
+        }
     }
     return w;
 }
 
 void DcsStemFilter::reply(uint16_t w) {
     uint8_t v;
-    if (role_ == StemRole::Identity) if (FILE *f = cmd_log()) { std::fprintf(f, "%llu R %04x\n", (unsigned long long)dcs_stem_clock.load(std::memory_order_relaxed), w); std::fflush(f); }
+    if (role_ == StemRole::Identity && !tracker_) if (FILE *f = cmd_log()) { std::fprintf(f, "%llu R %04x\n", (unsigned long long)dcs_stem_clock.load(std::memory_order_relaxed), w); std::fflush(f); }
     if ((w & 0xFFu) != 0 || !pending_.pop(v)) return;   // a play's reply is the voice mask in the high byte
-    dcs_stem_stats.replies.fetch_add(1, std::memory_order_relaxed);
+    if (!tracker_) dcs_stem_stats.replies.fetch_add(1, std::memory_order_relaxed);
     if (!(v & 1u)) return;
     const unsigned mask = (w >> 8) & 0x7Fu;
     for (unsigned voice = 0; voice < 8; ++voice) if ((mask >> voice) & 1u) owner_[voice] = VoiceOwner(v >> 1);

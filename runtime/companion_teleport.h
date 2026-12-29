@@ -267,10 +267,15 @@ public:
 
     template<class Read, class Write>
     void reset(Read read, Write write) {
+        for (unsigned p = 0; p < 4u; ++p) {
+            if (slots_[p].stage == VisualStage::Depart &&
+                read(kGameState) == 0x400Fu && read(rec(p) + kOffFade) >= 30u) {
+                write(rec(p) + kOffFade, 1u);
+            }
+            slots_[p] = Slot{};
+        }
         restore_help9(write);
-        for (auto& s : slots_) s = Slot{};
         publish_current(0u);
-        (void)read;
     }
 
     void reset_no_ram() {
@@ -339,12 +344,14 @@ public:
             const uint32_t partner = read(base + kOffPartner);
             const bool alive_ai = ((ai_seats & in_game) & (1u << p)) != 0u && pstate == 1u;
             if (!alive_ai || level != s.req.level_id || (f8fe & 0x20u) != 0u || partner != 0u) {
+                if (s.stage == VisualStage::Depart && read(base + kOffFade) >= 30u) write(base + kOffFade, 1u);
                 s = Slot{};
                 continue;
             }
             if (paused) {
                 // Keep timers frozen while paused so pre-charge and watchdogs do not skip.
                 s.stage_start_cycle += cycle_dt;
+                if (s.stage == VisualStage::Depart) need_help9_suppress = true;
                 continue;
             }
             const float self_pos[3] = {
@@ -412,6 +419,11 @@ public:
                     s.phase = std::clamp((60.0f - float(fade)) / 30.0f, 0.0f, 1.0f);
                     // Keep EN_PL_DEST clear if a player steps onto our chosen spot before the snap frame.
                     const int pick = pick_clear_dest(p, s.req, s.chosen, in_game, read);
+                    if (pick < 0 && fade <= 34) {
+                        write(base + kOffFade, 1u);
+                        s = Slot{};
+                        continue;
+                    }
                     if (pick >= 0 && uint8_t(pick) != s.chosen) {
                         s.chosen = uint8_t(pick);
                         const float* d = s.req.dest[s.chosen];
@@ -420,7 +432,10 @@ public:
                         write_f32(write, base + kOffDest + 8u, d[2]);
                     }
                     need_help9_suppress = true;
-                    if (cycle >= s.stage_start_cycle + kPhaseTimeout) s = Slot{};
+                    if (cycle >= s.stage_start_cycle + kPhaseTimeout) {
+                        if (read(base + kOffFade) >= 30u) write(base + kOffFade, 1u);
+                        s = Slot{};
+                    }
                 } else {
                     // Fade just crossed below 30 (or finished): the snap frame ran!
                     const float* d = s.req.dest[s.chosen];
@@ -439,7 +454,10 @@ public:
                         // Respect a player who stepped onto the landing during
                         // the snap. Never force the two bodies into each other.
                         const int pick = pick_clear_dest(p, s.req, s.chosen, in_game, read);
-                        if (pick < 0) { s = Slot{}; continue; }
+                        if (pick < 0) {
+                            s = Slot{};
+                            continue;
+                        }
                         s.chosen = uint8_t(pick);
                         d = s.req.dest[s.chosen];
                     }

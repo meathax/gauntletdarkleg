@@ -899,20 +899,45 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
     if (enhancements_ & kSummoningEffects) observe_generators(ram, frame, count);
     if (dismembers() && count && !objects.empty()) {
         // The creature node can be an invisible parent of several independent draw meshes.
-        std::array<std::pair<uint32_t, unsigned>, 25> roots;
+        // Per-frame open-addressed memo avoids repeating 24-hop parent walks and binary searches across sibling parts.
+        static constexpr uint32_t kMemoMask = 4095u;
+        struct NodeRootMemo {
+            struct Slot { uint32_t node = 0; uint32_t gen = 0; int8_t root = -1; };
+            std::array<Slot, kMemoMask + 1u> slots{};
+            uint32_t gen = 0;
+            void reset() { if (++gen == 0u) { slots = {}; gen = 1u; } }
+            bool find(uint32_t node, int8_t& out) const {
+                const uint32_t idx = (node * 2654435761u) >> 20;
+                for (uint32_t p = 0; p < 8u; ++p) {
+                    const Slot& s = slots[(idx + p) & kMemoMask];
+                    if (s.gen != gen) return false;
+                    if (s.node == node) { out = s.root; return true; }
+                }
+                return false;
+            }
+            void put(uint32_t node, int8_t root) {
+                const uint32_t idx = (node * 2654435761u) >> 20;
+                for (uint32_t p = 0; p < 8u; ++p) {
+                    Slot& s = slots[(idx + p) & kMemoMask];
+                    if (s.gen != gen || s.node == node) { s = {node, gen, root}; return; }
+                }
+                // Leave existing entries intact on 8-way saturation so seeded creature roots can never be evicted.
+            }
+        };
+        static thread_local NodeRootMemo memo;
+        memo.reset();
         std::array<std::pair<uint32_t, unsigned>, 50> aux_nodes;
         unsigned root_count = 0, aux_count = 0;
         for (unsigned i = 0; i < count; ++i) {
             if (!state_.actor_nodes[i]) continue;
-            roots[root_count++] = {state_.actor_nodes[i], i};
+            memo.put(state_.actor_nodes[i], static_cast<int8_t>(i));
+            ++root_count;
             const uint32_t cr = G_CREATURES + i * kCreatureSize;
             const uint32_t sh = ram.u32(cr + 0x1BCu);
             const uint32_t ex = ram.u32(cr + 0x1C0u);
             if (sh) aux_nodes[aux_count++] = {sh, i * 2u};
             if (ex) aux_nodes[aux_count++] = {ex, i * 2u + 1u};
         }
-        const auto end = roots.begin() + root_count;
-        std::sort(roots.begin(), end);
         const auto aux_end = aux_nodes.begin() + aux_count;
         std::sort(aux_nodes.begin(), aux_end);
         if (root_count) for (const SceneObject& object : objects) {
@@ -926,24 +951,27 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
                     else extra_ids[aux->second >> 1] = identity;
                 }
             }
+            uint32_t visited[24];
+            unsigned nvis = 0;
+            int8_t found = -1;
             uint32_t node = object.node;
             for (unsigned depth = 0; node && depth < 24; ++depth) {
-                const auto root = std::lower_bound(roots.begin(), end, node,
-                    [](const auto& entry, uint32_t address) { return entry.first < address; });
-                if (root != end && root->first == node) {
-                    DeathPose& pose = poses[root->second];
-                    const uint32_t model = object.obj_id >> 16;
-                    const uint32_t base = ram.u32(G_MODEL_BASE + 4 * model);
-                    if (pose.count < pose.parts.size() && ram.ok(base)) {
-                        const bool bb_card = object.mesh_type == 9 &&
-                                             (object.billboard != 0 || object.billboard_applied != 0 ||
-                                              (object.flags & 0x0F000000u) != 0);
-                        pose.parts[pose.count++] = {model, object.lodrec, base, identity, object.world, bb_card};
-                    }
-                    break;
-                }
+                if (memo.find(node, found)) break;
+                visited[nvis++] = node;
                 if (!ram.ok(node, 0x1Cu)) break;
                 node = depth == 0 ? object.parent : ram.u32(node + 0x18u);
+            }
+            for (unsigned vi = 0; vi < nvis; ++vi) memo.put(visited[vi], found);
+            if (found >= 0) {
+                DeathPose& pose = poses[static_cast<unsigned>(found)];
+                const uint32_t model = object.obj_id >> 16;
+                const uint32_t base = ram.u32(G_MODEL_BASE + 4 * model);
+                if (pose.count < pose.parts.size() && ram.ok(base)) {
+                    const bool bb_card = object.mesh_type == 9 &&
+                                         (object.billboard != 0 || object.billboard_applied != 0 ||
+                                          (object.flags & 0x0F000000u) != 0);
+                    pose.parts[pose.count++] = {model, object.lodrec, base, identity, object.world, bb_card};
+                }
             }
         }
     }
@@ -1399,7 +1427,7 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
     const float now = frame.game_time;
     std::erase_if(state_.fragments, [&](const GoreFragment& f) {
         const float age = now - f.born;
-        return age > kGoreChunkLife || (f.fall && age > gore_fragment_path(f).contact);
+        return age > kGoreChunkLife || (f.fall && age > f.flight);
     });
     std::erase_if(state_.drops, [&](const GoreDrop& d) {
         const float age = now - d.born;
@@ -1443,8 +1471,10 @@ static void ground_fragment(const GroundProbe& ground, GoreFragment& f) {
     if (g == Ground::kVoid) {
         f.fall = true;
         f.carrier = 0;
+        f.bounce = 0.0f;
         f.floor_y = f.origin[1] - kGroundFallDepth;
-        f.flight = gore_fragment_path(f).total;
+        f.flight = gore_contact_time(f.origin[1], f.velocity[1], f.gravity > 0.0f ? f.gravity : 24.0f,
+                                     f.floor_y + gore_rest_lift(f));
         return;
     }
     f.floor_y = hit.y + kFragmentLift;
@@ -3656,7 +3686,6 @@ void GoreTracker::spawn_signature(const GuestRam& ram, const DeathSequence& seq,
             f.spin[k] = (random_unit(random) * 2.0f - 1.0f) * 14.0f;
         }
         f.seed = random_next(random); f.shape = shape; f.material = m; f.element = element;
-        if (ground_) ground_fragment(*ground_, f);
         f.flight = gore_fragment_path(f).total;
         state_.fragments.push_back(f);
     };

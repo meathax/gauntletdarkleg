@@ -133,6 +133,7 @@
         for(unsigned p=0;p<kPlayers;++p)if(!(used&(1u<<p))){slot=p;break;}
         auto seats=guest_seats;
         if(slot==kPlayers)return "The party is full (4 players)";
+        for(auto& c:name)if(static_cast<unsigned char>(c)<32)c=' ';
         if(name.empty()||name.size()>40)name=member_name(owner)+" "+std::to_string(controller+1);
         seats.push_back({slot,controller,owner,std::move(name)});
         adopt_guest_seats(std::move(seats));

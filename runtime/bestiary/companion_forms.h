@@ -10,6 +10,7 @@ namespace gdl::bestiary {
 // results. An unavailable disk or tree leaves the native AI hero playable.
 class CompanionForms {
     std::array<int,4> prepared_{{-1,-1,-1,-1}};
+    std::array<Body,4> bodies_{};
     std::future<Body> job_;
     int loading_=-1;
 public:
@@ -22,6 +23,7 @@ public:
             if(wanted[i]<0 && prepared_[i]>=0) {
                 party.prepare(i,{});
                 prepared_[i]=-1;
+                bodies_[i].reset();
             }
         }
         if(job_.valid()) {
@@ -29,7 +31,17 @@ public:
             auto body=job_.get();
             for(unsigned i=0;i<4;++i)if(wanted[i]==loading_) {
                 prepared_[i]=loading_;
+                bodies_[i]=body;
                 party.prepare(i,body);
+            }
+        }
+        // Share an already-decoded immutable model across seats choosing the same enemy form.
+        for(unsigned i=0;i<4;++i)if(wanted[i]>=0 && prepared_[i]!=wanted[i]) {
+            for(unsigned j=0;j<4;++j)if(prepared_[j]==wanted[i] && bodies_[j]) {
+                prepared_[i]=wanted[i];
+                bodies_[i]=bodies_[j];
+                party.prepare(i,bodies_[j]);
+                break;
             }
         }
         for(unsigned i=0;i<4;++i)if(wanted[i]>=0 && prepared_[i]!=wanted[i]) {

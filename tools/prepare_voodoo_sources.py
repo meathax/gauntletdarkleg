@@ -26,7 +26,7 @@ DEVICE2 = ['reg_sargb_w','recompute_video_memory','begin_triangle','draw_triangl
 
 OUTPUT_NAMES=('voodoo_tables.h','voodoo_tables.inc','voodoo_methods.inc',
     'voodoo_declarations.h','voodoo_readers.h','voodoo_excerpts.json',
-    'voodoo_render_portable.cpp','voodoo_portability.json')
+    'voodoo_render_portable.cpp','voodoo_render_portable.h','voodoo_portability.json')
 
 
 def validate_output(vendor, output, project_roots):
@@ -154,6 +154,13 @@ def main():
     replacements=[('u64 expanded = *(u64 *)ditherow;', 'u64 expanded; std::memcpy(&expanded, ditherow, sizeof(expanded));',1),
                   ('*(u64 *)&dest[x] = expanded;', 'std::memcpy(&dest[x], &expanded, sizeof(expanded));',2)]
     changes=[]
+    # A queued polygon carries the outfit selected at submission, never a pointer to mutable TMU state.
+    header=(args.vendor/'upstream/voodoo_render.h').read_text()
+    old='struct poly_data\n{\n'
+    new=old+'\tconst gdl::outfits::Image *outfit[2] = {};\n'
+    if header.count(old)!=1:raise ValueError('Pinned polygon data declaration changed')
+    (args.output/'voodoo_render_portable.h').write_text(header.replace(old,new))
+    changes.append({'source':'upstream/voodoo_render.h','old':old,'new':new,'count':1,'purpose':'Optional host outfit images for the two texture units.'})
     for old,new,count in replacements:
         if render.count(old)!=count:raise ValueError('Pinned unaligned-access pattern changed')
         changes.append({'old':old,'new':new,'count':count})
@@ -210,7 +217,7 @@ def main():
     # Optional filtering belongs to this generated host copy; vendored source
     # and the default exact sampler are unchanged.
     old='inline rgbaint_t ATTR_FORCE_INLINE rasterizer_texture::combine_texture('
-    new='#include "anisotropic.inc"\n\n'+old
+    new='#include "anisotropic.inc"\n#include "outfit_sample.inc"\n\n'+old
     if render.count(old)!=1:raise ValueError('Pinned optional sampler insertion point changed')
     render=render.replace(old,new)
     changes.append({'old':old,'new':new,'count':1,'purpose':'Opt-in derivative-based anisotropic texture sampling.'})
@@ -229,13 +236,18 @@ def main():
         if render.count(old)!=1:raise ValueError('Pinned texture sampling call changed')
         render=render.replace(old,new)
         changes.append({'old':old,'new':new,'count':1,'purpose':'Keep original sampler at1x; use true texture footprint at2/4/8/16x.'})
+        old=f'rgbaint_t texel_t{unit} = {new};'
+        new=old+f'\n\t\t\t\tif (poly.outfit[{unit}]) gdl_outfit_rgb(*poly.outfit[{unit}], texel_t{unit}, texmode{unit}, iters{unit}, itert{unit}, iterw{unit}, lodbase{unit});'
+        if render.count(old)!=1:raise ValueError('Pinned texture combine input changed')
+        render=render.replace(old,new)
+        changes.append({'old':old,'new':new,'count':1,'purpose':'Use matched HD outfit colour before TMU combine, keeping arcade alpha.'})
     # Measured GDL states use the same exact template as upstream predefinitions.
     # Keep the additions outside the immutable vendor tree and retain fallback.
     old='static_rasterizer_info s_predef_raster_table[] =\n{\n'
     new=old+'#include "gauntdl_rasterizers.inc"\n'
     if render.count(old)!=1:raise ValueError('Pinned rasterizer table insertion point changed')
     render=render.replace(old,new)
-    changes.append({'old':old,'new':new,'count':1,'purpose':'Exact-match templates for twelve measured GDL states; see runtime/voodoo_compat/gauntdl_rasterizers.inc for replay provenance.'})
+    changes.append({'old':old,'new':new,'count':1,'purpose':'Exact-match templates for the measured GDL states; see runtime/voodoo_compat/gauntdl_rasterizers.inc for provenance.'})
     (args.output/'voodoo_render_portable.cpp').write_text(render)
     (args.output/'voodoo_portability.json').write_text(json.dumps({'source':'upstream/voodoo_render.cpp','changes':changes,'setup_changes':setup_changes,'purpose':'Avoid unaligned u64 accesses and undefined setup casts/signed overflow; preserve pinned binary results.','setup_reference':'build/reference/voodoo_degenerate_v2'},indent=2)+'\n')
     (args.output/'voodoo_excerpts.json').write_text(json.dumps({'source_manifest':str(args.vendor/'manifest.json'),'excerpts':provenance},indent=2)+'\n')

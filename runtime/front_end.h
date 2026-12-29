@@ -95,7 +95,7 @@ public:
     bool process_event(const SDL_Event &event);
     // Inside an ImGui frame, after menu_theme::ensure_loaded. Also call while
     // transition_active() (a screen fading out, the black curtain lifting).
-    void draw(float ui_scale);
+    void draw(float ui_scale, bool models_ready = true);
     // The action chosen since the last call (None if none).
     FrontEndAction take_action();
     // Diagnostic: the item under the cursor, by label.
@@ -117,6 +117,7 @@ public:
     void release_join(int player);
     const std::array<JoinSlot,4> &join_slots() const {return join_.slots();}
     bool starting() const {return starting_;}
+    bool awaiting_start_picture() const {return await_picture_;}
 
     // ---- Transitions.
     bool transition_active() const;
@@ -208,8 +209,6 @@ private:
     uint32_t chooser_pad_=0;
     uint32_t menu_pad_=0;          // the controller that moved the cursor off Start Game
     bool starting_=false;          // a join began: the title goes to black
-    uint64_t start_hold_id_=0;     // ... or, with a held picture (presenter_picture.h), dissolves into the character select
-    double start_hold_at_=0;
     // Transitions (steady-clock seconds).
     Ramp curtain_;                 // black over the picture: 0 clear, 1 black
     bool hold_black_=false;        // keep black until the arcade is ready (boot, Exit to Menu)

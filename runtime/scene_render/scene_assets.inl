@@ -214,6 +214,25 @@
         return out;
     }
     // Render thread, command list open: neutral stand-ins for the descriptors of absent maps (and the "no maps" draw)
+    // Record immutable texture uploads ahead of the render pass. Interleaving
+    // copies and barriers with geometry splits MSAA draws differently on a
+    // cache miss. Keep movie updates on the main list in presentation order.
+    Com<ID3D12GraphicsCommandList> upload_list;
+    bool uploading = false;
+    ID3D12GraphicsCommandList* texture_commands() {
+        if (!uploading) {
+            if (!fx->upload_alloc)
+                check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator),
+                      reinterpret_cast<void**>(fx->upload_alloc.put())), "texture allocator");
+            check(fx->upload_alloc->Reset(), "texture allocator reset");
+            if (!upload_list)
+                check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, fx->upload_alloc.get(), nullptr,
+                      __uuidof(ID3D12GraphicsCommandList), reinterpret_cast<void**>(upload_list.put())), "texture list");
+            else check(upload_list->Reset(fx->upload_alloc.get(), nullptr), "texture list reset");
+            uploading = true;
+        }
+        return upload_list.get();
+    }
     void ensure_neutral_materials() {
         if (neutral_ready) return;
         neutral_ready = true;
@@ -232,9 +251,9 @@
             D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
             dst.pResource = neutral_tex[k].get(); dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             src.pResource = up.get(); src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; src.PlacedFootprint = fp;
-            cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            texture_commands()->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
             const D3D12_RESOURCE_BARRIER b = transition(neutral_tex[k].get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            cmd->ResourceBarrier(1, &b);
+            texture_commands()->ResourceBarrier(1, &b);
             fx->pending_uploads.push_back(std::move(up));
             device->CreateShaderResourceView(neutral_tex[k].get(), nullptr, srv_cpu(kSrvMatNone + k));
             if (k > 0) device->CreateShaderResourceView(neutral_tex[k].get(), nullptr, srv_cpu(kSrvSoftBlock + k));    // t4..t6 of the soft-shaft block (t3 is the depth copy)
@@ -268,11 +287,11 @@
                     D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
                     dst.pResource = pm.tex[k].get(); dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; dst.SubresourceIndex = l;
                     src.pResource = pm.up[k].get(); src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; src.PlacedFootprint = pm.fp[k][l];
-                    cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+                    texture_commands()->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
                 }
                 const D3D12_RESOURCE_BARRIER b = transition(pm.tex[k].get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 if (defer_install_barriers) install_barriers.push_back(b);
-                else cmd->ResourceBarrier(1, &b);
+                else texture_commands()->ResourceBarrier(1, &b);
                 fx->pending_uploads.push_back(std::move(pm.up[k]));
             }
             pm.installed = true;
@@ -534,7 +553,7 @@
                 D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
                 dst.pResource = pt.tex.get(); dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; dst.SubresourceIndex = l;
                 src.pResource = pt.up.get(); src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; src.PlacedFootprint = pt.fp[l];
-                cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+                texture_commands()->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
             }
             if (prep_split_log) {
                 install_copies += pt.fp.size();
@@ -542,7 +561,7 @@
             }
             const D3D12_RESOURCE_BARRIER b = transition(pt.tex.get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             if (defer_install_barriers) install_barriers.push_back(b);     // install_adopted(): one barrier call for the batch
-            else cmd->ResourceBarrier(1, &b);
+            else texture_commands()->ResourceBarrier(1, &b);
             fx->pending_uploads.push_back(std::move(pt.up));
             pt.installed = true;       // a second id, or the cache after a flush, only needs a descriptor
         }
@@ -698,11 +717,11 @@
             ++installed_n;
         }
         defer_install_barriers = false;
-        if (!install_barriers.empty()) cmd->ResourceBarrier(static_cast<UINT>(install_barriers.size()), install_barriers.data());
+        if (!install_barriers.empty()) texture_commands()->ResourceBarrier(static_cast<UINT>(install_barriers.size()), install_barriers.data());
         install_barriers.clear();
     }
     void forget_mesh(const Mesh* m) {
-        mesh_cache.erase(m); mask_card_cache.erase(m); soft_obj_cache.erase(m); glow_obj_cache.erase(m);
+        mesh_cache.erase(m); mask_card_cache.erase(m); soft_obj_cache.erase(m); glow_obj_cache.erase(m); solid_obj_cache.erase(m);
         fluid_lava_mesh.erase(m); ws_mesh.erase(m); fog_mesh_sources.erase(m); gore_fx_bounds_.erase(m); light_sources.forget_mesh(m);   // all keyed by Mesh*: a freed address may be reused by another mesh
         for (auto it = fluid_uv_basis_cache.begin(); it != fluid_uv_basis_cache.end();) it = it->first.mesh == m ? fluid_uv_basis_cache.erase(it) : std::next(it);
         for (auto it = fluid_level_cache.begin(); it != fluid_level_cache.end();) it = it->first.mesh == m ? fluid_level_cache.erase(it) : std::next(it);

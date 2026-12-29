@@ -2834,7 +2834,7 @@ void CSTraceGlossy(uint3 id : SV_DispatchThreadID) {
     const Surface s = surface_trace(px);
     if (!s.valid) { out_refl[px] = float4(0, 0, 0, -1.0); return; }
     const float half_rate_rough = rlvl >= 2u ? 0.34 : 0.22;
-    if (s.roughness > half_rate_rough && s.metallic < 0.35 && s.material != 7u && s.material != 8u && !all(uint2(px & 1) == phase_offset())) {
+    if (u3.z == 0u && s.roughness > half_rate_rough && s.metallic < 0.35 && s.material != 7u && s.material != 8u && !all(uint2(px & 1) == phase_offset())) {
         out_refl[px] = float4(0, 0, 0, -2.0);
         return;
     }

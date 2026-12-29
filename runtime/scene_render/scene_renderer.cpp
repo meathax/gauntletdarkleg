@@ -36,9 +36,11 @@
 #include "scene_char_classify.h"
 #include "hero_model.h"
 #include "hero_ensemble.h"
+#include "hero_joints.h"
 #include "hero_carry.h"
 #include "hero_lanes.h"
 #include "hero_store.h"
+#include "hero_clearance.h"
 #include "hero_physics_signal.h"
 #include "../bestiary/enemy_forms.h"
 #include "../bestiary/weapon.h"
@@ -798,7 +800,9 @@ struct SceneRenderer::Impl {
     // belongs to the context.
     struct FrameCtx {
         Com<ID3D12CommandAllocator> alloc;
+        Com<ID3D12CommandAllocator> upload_alloc;
         Com<ID3D12Resource> vb_dyn, cb_draw, cb_frame, query_buf;
+        D3D12_GPU_VIRTUAL_ADDRESS cb_draw_base = 0;
         uint8_t *vb_dyn_p = nullptr, *cb_draw_p = nullptr, *cb_frame_p = nullptr;
         std::vector<Com<ID3D12Resource>> pending_uploads;
         uint64_t fence = 0;               // fence value signalled after the submission that used this context
@@ -916,6 +920,7 @@ struct SceneRenderer::Impl {
     std::unordered_map<uint32_t, Com<ID3D12PipelineState>> psos;
     Com<ID3D12DescriptorHeap> rtv_heap, dsv_heap, srv_heap;
     uint32_t rtv_inc = 0, srv_inc = 0;
+    D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu_base{};
     Com<ID3D12Resource> colour, motion, depth, colour_res, motion_res, dst_copy, accum, accum_res;
     Com<ID3D12Resource> layer_depth;                      // depth of the 2D layer (blits test against each other)
     uint32_t layer_depth_w = 0, layer_depth_h = 0;
@@ -1219,8 +1224,10 @@ struct SceneRenderer::Impl {
         return h * 2246822519u;
     }
     bool rt_debug_log = std::getenv("GDL_SCENE_RT_DEBUG") != nullptr;
+    const void* guide_owner = nullptr;
 
-    Impl(const RenderOptions& o, TextureSource* t, const DeviceBinding& b) : opt(o), tsrc(t), binding(b) {
+    Impl(const void* owner_ptr, const RenderOptions& o, TextureSource* t, const DeviceBinding& b)
+        : opt(o), tsrc(t), binding(b), guide_owner(owner_ptr) {
         if (opt.exact565) opt.msaa = 1;
         const char* portrait = std::getenv("GDL_SCENE_CHARACTER_LIGHTING");
         opt.character_lighting = opt.exact565 || !opt.three_d ? 0 :
@@ -1321,6 +1328,7 @@ struct SceneRenderer::Impl {
         pass_profiler_open();                  // open only after successful renderer initialization
     }
     ~Impl() {
+        gdl::rt::clear(guide_owner);
         try { gdl::pso::library().save(); } catch (...) {}
         character_close(); prop_close(); hero_close();
         try { wait(); read_gpu_time(); } catch (...) {}
@@ -1334,7 +1342,7 @@ struct SceneRenderer::Impl {
         return h;
     }
     D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu(unsigned i) { auto h = srv_heap->GetCPUDescriptorHandleForHeapStart(); h.ptr += static_cast<SIZE_T>(i) * srv_inc; return h; }
-    D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu(unsigned i) { auto h = srv_heap->GetGPUDescriptorHandleForHeapStart(); h.ptr += static_cast<UINT64>(i) * srv_inc; return h; }
+    D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu(unsigned i) { auto h = srv_gpu_base; h.ptr += static_cast<UINT64>(i) * srv_inc; return h; }
 
     Com<ID3D12Resource> committed(const D3D12_RESOURCE_DESC& d, D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE* clear, const char* what) {
         Com<ID3D12Resource> r;
@@ -1901,6 +1909,9 @@ struct SceneRenderer::Impl {
     void batch_textures(const GuestRam& ram, const FrameState& st, const SceneObject& o, const Mesh* g,
                         const GpuMesh& gm, const Batch& b, bool death_flash, DrawCB& cb, BatchTextures& textures) {
         auto& [frame_hold, mask_hold, authored_hold, t0, t1, mask_t1, tid, authored_lightmap] = textures;
+        // Reuse the three Tex holders across draws. texture_ref writes a holder
+        // before returning it. Only these two optional bindings can go unset.
+        t1 = mask_t1 = nullptr;
         // node texture override (+0x28 / +0x2C): replaces the texture whose index equals the
         // selector, or every texture when the selector is below -1
         tid = b.tex;
@@ -2020,7 +2031,7 @@ struct SceneRenderer::Impl {
         ID3D12PipelineState* const state = override_pso ? override_pso : pso(st, a2c, cull, (cb.flags & F_PARTICLE) != 0);
         fluid_draw = 0; slime_draw = false; solid_draw = false; solid_variant = 0;
         if (bound_pso != state) set_pipeline_state(state);
-        cmd->SetGraphicsRootConstantBufferView(0, fx->cb_draw->GetGPUVirtualAddress() + static_cast<UINT64>(draw_count) * kDrawStride);
+        cmd->SetGraphicsRootConstantBufferView(0, fx->cb_draw_base + static_cast<UINT64>(draw_count) * kDrawStride);
         const uint32_t srv0 = t0 && t0->valid ? t0->srv : kSrvWhite;
         const uint32_t srv1 = t1 && t1->valid ? t1->srv : (char_map_srv ? char_map_srv : kSrvWhite);   // character class map (scene_character.inl)
         if (bound_root_srv[2] != srv0) set_graphics_root_descriptor_table(2, srv0);
@@ -2211,7 +2222,7 @@ struct SceneRenderer::Impl {
             compact_static_geometry();
         round_begin_frame();
         if (round_on()) for (const SceneObject& o : f.objects) if (round_translucent(o)) round_see(o, geo.get(ram, o));
-        sky_begin_frame();
+        sky_begin_frame(ram, f);
         character_begin_frame(ram);
         rt_frame = rt && (rt_level > 0 || rt_gi_level > 0 || rt_pt_level > 0);
         n_targets = rt_frame ? 5 : 2;
@@ -2280,7 +2291,7 @@ struct SceneRenderer::Impl {
                 if (std::fabs(k[1]) <= std::fabs(kick[1])) continue;
                 float p[3];
                 mat_xform(view.view_matrix, death.center, p);
-                if (p[2] > view.near_z && std::fabs(p[0] * view.xscale) < 256 * p[2] &&
+                if (p[2] > view.near_z && std::fabs(p[0] * view.xscale) < 0.5f * game_w * p[2] &&
                     std::fabs(p[1] * view.yscale) < 192 * p[2]) kick = k;
             }
             view.xcenter += kick[0];
@@ -2514,7 +2525,6 @@ struct SceneRenderer::Impl {
             info->tan_half_fov_x = v.xscale > 0 ? 0.5f * game_w / v.xscale : 0.0f;
             info->tan_half_fov_y = v.yscale > 0 ? 0.5f * 384.0f / v.yscale : 0.0f;
         }
-        std::memcpy(fx->cb_frame_p, &fc, sizeof fc);
 
         // ---- pass setup
         prof_mark("frame_begin"); pass_cpu("frame_begin");
@@ -2573,8 +2583,8 @@ struct SceneRenderer::Impl {
             if(rf.reset || dt>0.f)ripples->execute(cmd.get(), ctx_index, rf);
             ripples->fill_frame(fc.ripple_grid, true);
             ripple_srv_active = ripples->current_srv();
-            std::memcpy(fx->cb_frame_p, &fc, sizeof fc);
         }
+        std::memcpy(fx->cb_frame_p, &fc, sizeof fc);
         set_graphics_root_signature(root.get());
         cmd->SetGraphicsRootConstantBufferView(1, fx->cb_frame->GetGPUVirtualAddress());
         set_graphics_root_descriptor_table(4, kSrvDst);
@@ -2750,6 +2760,26 @@ struct SceneRenderer::Impl {
                     if (props_on && props.keeps(o.node)) rt_rest.push_back(oi);   // kPropKeep: the replaced draw itself, at its own place
                 }
                 rt_split = rt_order.size();
+                {
+                    // Front-to-back sort pure solid opaque draws by near view-Z to slash 5-MRT PSRT + POM overdraw,
+                    // keeping depth-biased decals, alpha-test cutouts, non-zwrite, blended, and alpha-subtree draws
+                    // after them in their original painter's order.
+                    auto is_solid_sort = [&](uint16_t oi) {
+                        const SceneObject& o = f.objects[oi];
+                        return o.bias == 0 && o.transparency == 0 && !o.deferred && !o.in_alpha_subtree &&
+                               !(o.flags & 0x608000C0u) && !((o.flags & 0x10000u) && (o.lod_flags & 1u));
+                    };
+                    auto near_key = [&](uint16_t oi) {
+                        const SceneObject& o = f.objects[oi];
+                        // Huge sky/backdrop domes surrounding the camera draw behind foreground rooms, not before them.
+                        const float k = (o.radius > 200.0f && o.model_view[11] < o.radius && (o.mesh_type == 9 || o.mesh_type == 12))
+                                            ? (o.model_view[11] + o.radius)
+                                            : (o.model_view[11] - o.radius);
+                        return std::isfinite(k) ? k : 1.0e30f;
+                    };
+                    const auto solid_end = std::stable_partition(rt_order.begin(), rt_order.end(), is_solid_sort);
+                    std::stable_sort(rt_order.begin(), solid_end, [&](uint16_t a, uint16_t b) { return near_key(a) < near_key(b); });
+                }
                 if (world_mode > 0 && f.rt_world) {
                     { gdl::rt::RtLighting::HostTimer ht(rt.get(), "host_world"); rt_world_prepass(f, v); }
                     for (size_t e = 0; e < rt_extra_objs.size() && f.objects.size() + e < 0xFFFFu; ++e)
@@ -2777,6 +2807,11 @@ struct SceneRenderer::Impl {
                 rt_order.insert(rt_order.end(), rt_rest.begin(), rt_rest.end());
                 order = &rt_order;
             }
+            // Arcade world effects can opt out of depth testing (node flag 0x40).
+            // In the first-person lens they must respect the foreground depth
+            // of both hands and their equipment. Leave UI blits alone.
+            const bool hands_in_view = !opt.exact565 && unsigned(f.first_person_slot) < heroes.size() &&
+                                       hero_view(heroes[f.first_person_slot]);
             // Type 8 uses the alpha queue with squared view distance (MBNodeBillboard).
             std::vector<std::pair<float, const SpriteNode*>>& sprites = sprite_order;
             sprites.clear();
@@ -2841,7 +2876,7 @@ struct SceneRenderer::Impl {
                     screen_vertex(vertices[5], xr, yb, oow, sr, tb, pxr, pyb, white, 1);
                     const float opacity = (255-b.alpha)*(255.0f-sprite.transparency)/255.0f;
                     DrawState state = blit_state(b.flags, b.colour, static_cast<uint8_t>(static_cast<int>(255-opacity)));
-                    state.depth_test = !(sprite.flags & 0x40);
+                    state.depth_test = hands_in_view || !(sprite.flags & 0x40);
                     state.zwrite = !(sprite.flags & 0x80);
                     DrawCB cb{};
                     cb.flags = F_SCREEN | F_AFFINE;
@@ -2887,6 +2922,7 @@ struct SceneRenderer::Impl {
                                      (realm_hub::env_gate() > 0 || (realm_hub::env_gate() < 0 && (opt.enhancements & kRealmAtmosphere)));
             hub_built_ = hub_sky_early_ = hub_ring_seen_ = false;
             hub_key_fx_.clear();
+            BatchTextures batch_scratch;
             // Seed actor roots in the same reusable table as their descendants. An ancestor
             // lookup now covers both cases without allocating a map node per draw.
             actor_lineage_cache.clear();
@@ -3013,6 +3049,7 @@ struct SceneRenderer::Impl {
                                                                                                           : morph_vertices(ram, o_src, gm);
                 const int draw_vb = draw_vbase != static_cast<int32_t>(gm.vbase) ? 1 : 0;
                 DrawState ds = object_state(o, *g, o.model_view[11], st.shade);
+                if (hands_in_view && (!ds.zwrite || (o.flags & 0x80000u))) ds.depth_test = true;
                 // The game's blob shadows (the disc under each player: object 0 of the player's model, 1 / 3 / 5 / 7, on the C path;
                 // under enemies, pickups and props: mesh type 2; both node flags 0x880, a negative depth bias and no depth write,
                 // docs/render_pipeline_5.md section 3) are left out while the ray-traced key-light shadows are on: the casters' own
@@ -3046,7 +3083,7 @@ struct SceneRenderer::Impl {
                         hub_sky_early_ = true;
                     }
                 }
-                const bool rt_inst = rt_frame && !rt_applied && ds.zwrite && !(summon && summon->form) && !backdrop;   // opaque: casts and receives
+                const bool rt_inst = rt_frame && !rt_applied && ds.zwrite && !(summon && summon->form) && !backdrop && !hero_view_hides(o);   // opaque: casts and receives
                 // Translucent shadows (opt.translucent_shadows): blended, non-depth-writing objects join the ray-traced scene
                 // as shadow-only instanced occluders (InstanceMask bit 8, GeoRecord.tint.w = 2). They are still drawn blended
                 // after the composite; only their shadow is added. Inert without ray tracing or the option.
@@ -3144,12 +3181,15 @@ struct SceneRenderer::Impl {
                 if (object_cb.rtpad[0] & kCharFlag) object_cb.spfx[3] = character_pack_wear(ram, o);
                 rows_from(o.model_view, object_cb.mv);
                 rows_from(*pm, object_cb.pmv);
+                if (Mat34 in_hand, prev_in_hand; hero_view_object(o, in_hand, &prev_in_hand)) { rows_from(in_hand, object_cb.mv); rows_from(prev_in_hand, object_cb.pmv); }   // a power-up's weapon (scene_viewmodel.inl)
                 object_cb.tint[0] = object_cb.tint[1] = object_cb.tint[2] = 1.0f; object_cb.tint[3] = static_cast<float>(o.bright);
                 bool hero_proxy = false;
                 if (!rt_only && !(hero_proxy=bestiary_draw(ram,f,prev,o,v,pv,object_cb,ds,fog_on))) {
                     if (auto* actor = hero_instance(o)) hero_proxy = hero_draw(*actor, v, pv, object_cb, ds, fog_on);
                     else hero_proxy = hero_pending(o);
                 }
+                // Without ray tracing, a replaced or loading hero needs no arcade texture decode or batch setup.
+                if (hero_proxy && !rt_inst && !rt_shadow_obj) continue;
                 const bool death_flash = is_enemy_death_flash(ram, o);
                 PropLight::Lit place;       // the baked light of the place where this prop stands (scene_prop_light.h)
                 if (prop_light.active() && ds.zwrite && !backdrop && !hero_proxy && !ooze && !death_flash && !(prop_fx > 0.0f) && !(summon && summon->form) &&
@@ -3170,9 +3210,8 @@ struct SceneRenderer::Impl {
                         continue;
                     }
                     DrawCB cb = object_cb;
-                    BatchTextures textures;
-                    batch_textures(ram, st, o, g, gm, b, death_flash, cb, textures);
-                    auto& [frame_hold, mask_hold, authored_hold, t0, t1, mask_t1, tid, authored_lightmap] = textures;
+                    batch_textures(ram, st, o, g, gm, b, death_flash, cb, batch_scratch);
+                    auto& [frame_hold, mask_hold, authored_hold, t0, t1, mask_t1, tid, authored_lightmap] = batch_scratch;
                     const TexNameTraits tt = tex_traits(ram, tid);
                     const auto fin_tid = tt.finish_pair();
                     // depth bias (node +0xC): grDepthBiasLevel(bias * 32 / z) with z of the node origin
@@ -3547,6 +3586,7 @@ struct SceneRenderer::Impl {
                         ocean_pending.push_back(std::move(w));
                         ++stats.ocean_batches;
                         char_map_srv = 0; tess_mode = 0;
+                        glow_overlay = false; cutout_overlay = false;
                         continue;
                     }
                     if (fluid_k >= 2u && water_on && water_level >= 2) {
@@ -3722,6 +3762,7 @@ struct SceneRenderer::Impl {
                         previous = &prev->psys[previous_it->second];
                     bool indexed = false;
                     DrawState ds = particle_state(ps.flags, ps.node_flags);
+                    if (hands_in_view) ds.depth_test = true;
                     if (opt.debug_particles_write_depth) ds.zwrite = true;
                     const ParticleProfile profile = particle_profile(
                         ps, ps.particle_count ? f.particles.data() + ps.first_particle : nullptr,
@@ -4153,7 +4194,7 @@ struct SceneRenderer::Impl {
             }
             const uint32_t stage_traveled = stage_title ? ram.u32(0x8021D07Cu) : 0; // CS_MAP_BLIT_DONE
             const uint32_t stage_complete = stage_title ? ram.u32(0x8021D060u) : 0; // CS_MAP_BLIT_OPEN
-            bool stage_title_drawn = false, stage_plate_drawn = false, stage_timer_drawn = false, stage_difficulty_drawn = false;
+            bool stage_title_drawn = false, stage_plate_drawn = false, stage_difficulty_drawn = false;
             // The plaque backs only the intro message (phase 0): the difficulty label is bare lettering, and the
             // rune hint shown while leaving (phase 9) must not get a long plaque.
             const bool stage_row_plate = stage_plate && stage_phase == 0 &&
@@ -4406,6 +4447,16 @@ struct SceneRenderer::Impl {
                 }
                 if (b.cls == kBlitText) {
                     const int y = std::abs(static_cast<int>(b.y));
+                    // Discard queued arcade countdown glyphs too, including a
+                    // frame restored with the text already in the display list.
+                    if ((b.colour & 0xFFFFFFu) == 0xFF0000u && b.x >= 218 && b.x <= 294 &&
+                        ((st.game_state == 0x400au && y >= 243 && y <= 266) ||
+                         (st.game_state == 0x400cu && y >= 275 && y <= 298))) continue;
+                    // The arcade welcome/choose banners span all four slots. The model panels
+                    // would occlude only some letters, leaving fragments over the centre statue or empty slots.
+                    // Match their large-font row even during the letter-by-letter entrance.
+                    if (st.game_state == 0x400au && opt.three_d && !opt.exact565 &&
+                        y >= 136 && y <= 170 && b.tex == 0x0e && b.h == 32) continue;
                     if (boss_art && b.owner == boss_owner && boss_growth > 0.0f) {
                         if (!boss_drawn) {
                             const float half = 200.0f * boss_growth;   // full size 400 x 100 of the 512 x 384 HUD space
@@ -4429,9 +4480,6 @@ struct SceneRenderer::Impl {
                             stage_difficulty_drawn = draw_stage_hud(*stage_difficulty, 184, 328, 274, 36);
                         if (stage_difficulty_drawn) continue;
                     }
-                    if (stage_plate && !stage_timer_drawn && y >= 275 && y <= 298 &&
-                        (b.colour & 0xFFFFFFu) == 0xFF0000u)
-                        stage_timer_drawn = draw_stage_hud(*stage_plate, 206, 306, 106, 43);
                 }
                 const bool item_icon = oi >= first_icon && oi < first_popup;
                 if(b.cls==kBlitHud && b.address && b.y==-0x152) {
@@ -4980,8 +5028,11 @@ struct SceneRenderer::Impl {
         prof_end0 = std::chrono::steady_clock::now();
         pass_cpu("deliver");
         check(cmd->Close(), "Close");
-        ID3D12CommandList* lists[] = {cmd.get()};
-        queue->ExecuteCommandLists(1, lists);
+        // One submission and one fence cover both allocators in this context.
+        ID3D12CommandList* lists[] = {upload_list.get(), cmd.get()};
+        if (uploading) check(upload_list->Close(), "close texture list");
+        queue->ExecuteCommandLists(uploading ? 2 : 1, lists + (uploading ? 0 : 1));
+        uploading = false;
         ++fence_value;
         check(queue->Signal(fence.get(), fence_value), "Signal");
         fx->fence = fence_value;
@@ -5006,6 +5057,7 @@ struct SceneRenderer::Impl {
         if (rt_frame && rt_ext && rt_traced) {
             // guide buffers for DLSS Ray Reconstruction (runtime/upscale), valid until the next render()
             gdl::rt::RrGuides g;
+            g.owner = guide_owner;
             g.normals = rt->rr_normals(); g.normals_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             g.diffuse_albedo = albedo.get(); g.diffuse_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
             g.specular_albedo = rt->rr_specular(); g.specular_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -5015,6 +5067,8 @@ struct SceneRenderer::Impl {
             g.world_to_view[15] = 1.0f;
             g.width = opt.width; g.height = opt.height;
             gdl::rt::publish(g);
+        } else {
+            gdl::rt::clear(guide_owner);
         }
         if (rt_frame) { rt_prev_jit[0] = jx; rt_prev_jit[1] = jy; }
         stats.rt_level = rt_frame ? std::max({rt_level, rt_gi_level, rt_pt_level}) : 0;
@@ -5068,6 +5122,7 @@ struct SceneRenderer::Impl {
 #include "scene_sky.inl"
 #include "scene_character.inl"
 #include "scene_hero.inl"
+#include "scene_hero_stage.inl"
 #include "scene_hero_lighting.inl"
 #include "scene_bestiary.inl"
 #include "scene_delit.inl"
@@ -5101,6 +5156,15 @@ struct SceneRenderer::Impl {
         const auto flush_t0 = std::chrono::steady_clock::now();
         wait();
         spfx_flush();
+        fxr.invalidate_history();
+        sky_reset_level();
+        // A reload can reuse the same creature nodes and simulation time.
+        // Start the new slimes without the old springs, glow or floor trails.
+        for (SlimeSlot& slot : slime_slots) slot = SlimeSlot{};
+        slime_splats = {};
+        slime_splat_next = slime_frame_no = 0;
+        slime_prev_time = -1.0;
+        slime_clock = slime_clock_off = 0.0;
         adopt_textures.clear();
         pending_adopt_tex.clear();
         pending_adopt_lm.clear();
@@ -5136,6 +5200,9 @@ struct SceneRenderer::Impl {
         trap_fx.clear();
         magic_fx.clear();
         turbo_fx.clear();
+        death_fx.clear();
+        ssp.tracks.clear(); ssp.last_time = -1.0e9f;
+        ripple_last_time = -1.0f; ripple_last_level = ~0u;
         if (rt) { rt->forget_all(); rt->collect(); rt->reset_history(); rt_ghosts.clear(); world_res.clear(); world_bytes = 0; ++tex_gen; }
         for (FrameCtx& c : ctx) retire(c.pending_uploads);
         geo.clear();
@@ -5151,7 +5218,7 @@ struct SceneRenderer::Impl {
 };
 
 SceneRenderer::SceneRenderer(const RenderOptions& options, TextureSource* textures, const DeviceBinding& binding)
-    : impl_(std::make_unique<Impl>(options, textures, binding)) {}
+    : impl_(std::make_unique<Impl>(this, options, textures, binding)) {}
 SceneRenderer::~SceneRenderer() = default;
 void SceneRenderer::render(const GuestRam& ram, const SceneFrame& cur, const SceneFrame* prev, const std::vector<int>* prev_index,
                            const OutputTargets& out, FrameInfo* info) {
@@ -5182,6 +5249,7 @@ void SceneRenderer::forget_model(uint32_t model) {
     r.model_traits_overflow.erase(model);
     r.fog_logged_models.erase(model);
     r.ooze_models.erase(model); r.audit_name_retry.erase(model);
+    r.round_models.erase(model); r.ws_logged_models.erase(model); r.light_sources.forget_model(model);
     const auto of_model = [model](uint32_t tid) { return (tid >> 16) == model; };
     // The worker replaces world textures, but both HUD paths load lazily
     // by model slot. A new occupant can reuse the previous hero's texture
@@ -5189,6 +5257,10 @@ void SceneRenderer::forget_model(uint32_t model) {
     for (auto* cache : {&r.hud_tex_cache, &r.hud_hd_tex_cache})
         for (auto it = cache->begin(); it != cache->end();) it = of_model(it->first) ? cache->erase(it) : std::next(it);
     for (auto it = r.audit_names.begin(); it != r.audit_names.end();) it = of_model(it->first) ? r.audit_names.erase(it) : std::next(it);
+    for (auto* kinds : {&r.fluid_sticky, &r.ws_tex, &r.fog_swamp_probe})   // what the names and texels of the slot's old textures said
+        for (auto it = kinds->begin(); it != kinds->end();) it = of_model(it->first) ? kinds->erase(it) : std::next(it);
+    for (auto* checked : {&r.lava_checked, &r.water_checked})
+        for (auto it = checked->begin(); it != checked->end();) it = of_model(it->first) ? checked->erase(it) : std::next(it);
     for (auto it = r.arrow_solid_frames.begin(); it != r.arrow_solid_frames.end();) it = of_model(it->first) ? r.arrow_solid_frames.erase(it) : std::next(it);
     for (auto it = r.animated_tids.begin(); it != r.animated_tids.end();) it = of_model(*it) ? r.animated_tids.erase(it) : std::next(it);
     for (auto it = r.pending_adopt_tex.begin(); it != r.pending_adopt_tex.end();) it = of_model(it->first) ? r.pending_adopt_tex.erase(it) : std::next(it);
@@ -5198,6 +5270,8 @@ void SceneRenderer::set_retire_sink(std::function<void(std::shared_ptr<void>)> s
 uint32_t SceneRenderer::refresh_texture_state(const GuestRam& ram) { return impl_->refresh_texture_state(ram); }
 void SceneRenderer::wait_for_gpu() { impl_->wait(); impl_->read_gpu_time(); }
 void SceneRenderer::set_look_ahead(const LookAhead& ahead) { impl_->look_ahead = ahead; }
+void SceneRenderer::set_hero_stage(std::vector<HeroChoice> wanted, unsigned keep) { impl_->hero_stage_wish.wanted = std::move(wanted); impl_->hero_stage_wish.keep = keep; }
+bool SceneRenderer::hero_waiting(unsigned slot, unsigned cls, unsigned colour) const { return impl_->hero_waiting(slot, cls, colour); }
 void SceneRenderer::set_title_finish(float weight) { impl_->title_finish = std::clamp(weight, 0.0f, 1.0f); }   // [title camera]
 void SceneRenderer::set_dac_tables(const uint8_t* tables) {
     Impl& m = *impl_;

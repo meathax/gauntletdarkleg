@@ -149,6 +149,7 @@
         check(device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(srv_heap.put())), "srv heap");
         rtv_inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         srv_inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        srv_gpu_base = srv_heap->GetGPUDescriptorHandleForHeapStart();
 
         // internal targets (colour, motion, depth, smoke accumulation); the results are delivered
         // into the single-sample targets of the caller at the end of each frame
@@ -296,6 +297,7 @@
         for (FrameCtx& c : ctx) {
             c.vb_dyn_p = map_buffer(c.vb_dyn, kDynVb, "dynamic vertices");
             c.cb_draw_p = map_buffer(c.cb_draw, static_cast<uint64_t>(kDrawStride) * kMaxDraws, "draw constants");
+            c.cb_draw_base = c.cb_draw->GetGPUVirtualAddress();
             c.cb_frame_p = map_buffer(c.cb_frame, 65536, "frame constants");
             c.query_buf = committed(buffer_desc(8 * (kPassPre + 1)), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, "query buffer");
         }

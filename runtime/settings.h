@@ -44,9 +44,9 @@ struct PcSettings {
     bool start_opens_pause=true;
     bool update_check=true; // title screen: a small note when a newer release is published (runtime/update_check.h)
     float volume=1.0f;
-    float audio_boost_db=0.0f; // host makeup gain with limiter (audio_output.h), 0..24 dB
+    float audio_boost_db=9.0f; // host makeup gain with limiter (audio_output.h), 0..24 dB
     float audio_music_volume=100.0f;   // music stem level 0..100 %, gain (p/100)^2 (needs audio_music = enhanced)
-    float menu_music_volume=80.0f;     // title/main menu music playlist 0..100 %, linear gain p/100
+    float menu_music_volume=80.0f;     // title/main menu music playlist 0..100 %, perceptual gain (p/100)^1.5
     float audio_ambience_volume=75.0f; // HD ambience (beds, living wind, and gothic spots) 0..100 %, gain (p/100)^1.45
     // Host-only audio enhancement (audio_enhance.h, docs/AUDIO_ENHANCEMENTS.md).
     // The defaults leave the host stream byte-identical to the unenhanced path.
@@ -57,6 +57,7 @@ struct PcSettings {
     std::string audio_music="enhanced";     // original|enhanced: the music is run apart from the effects and restored (docs/audio/STEMS.md)
     std::string audio_voice="enhanced";     // original|enhanced: narrator and character voices are run apart and made clearer
     std::string attract_sound="off";        // off|on: off mutes the arcade attract audio and loops the castle theme over the title fly-overs
+    std::string audio_effects="enhanced";   // original|enhanced: the board's own effects get body, their missing top octave and a little room (docs/audio/REMASTER.md)
     std::string audio_ducking="on";         // off|on: the music dips under the narrator (needs audio_voice = enhanced)
     std::string audio_sound_design="enhanced";  // original|enhanced: host sound engine with the gothic sound map (docs/audio/SOUND_ENGINE.md)
     std::string audio_kill_sound="on";          // off|on: subtle dark gothic kill confirmation & spawner destruction sounds
@@ -171,7 +172,7 @@ struct PcSettings {
     std::string camera_smoothing="subtle";   // off|subtle|smooth: the displayed camera eases after the game's own (scene_render/player_camera.h)
     std::string camera_stick="on";           // on|off: right stick dollies in/out (constant FOV, kept) and slides sideways (returns)
     float camera_fov=100.0f;                 // 70..130 percent: displayed field of view (100 = centre / default game FOV)
-    float first_person_fov=105.f, look_sensitivity=100.f, look_vertical_sensitivity=100.f, look_deadzone=12.f;
+    float first_person_fov=95.f, look_sensitivity=100.f, look_vertical_sensitivity=100.f, look_deadzone=12.f;
     std::string particle_quality="original"; // original|enhanced|ultra
     // GPU smoke and fire simulation, and projected persistent decals (RenderOptions::gpu_fx / decals).
     std::string gpu_fx="off";             // off|standard|high
@@ -209,7 +210,7 @@ struct PcSettings {
     std::string dynamic_weather="off";     // off|standard|high: per-realm rain, blizzard, ash/embers, sandstorm, storm lightning
     std::string interactive_surfaces="off";// off|on: 2D sliding-grid water/puddle ripples & recessed snow/sand/mud boot trails
     std::string geometry_detail="original"; // original|smoothed|enhanced|ultra (GPU PN-triangle tessellation + high-budget displacement)
-    // Fitted 3D hero character models (arcade = original arcade meshes; enhanced = fitted hero packs in heroes/).
+    // Fitted 3D hero character models (arcade = original meshes, animation and outfit textures; enhanced = fitted hero packs in heroes/).
     std::string character_models="enhanced"; // arcade|enhanced
     // Simulated capes, skirts, hair and beards on the enhanced heroes (off: they follow the body rigidly).
     std::string hero_physics="on";          // on|off
@@ -218,7 +219,7 @@ struct PcSettings {
     // Keys, food and power-ups drawn as textured 3D models with PBR maps instead of the arcade's flat cards (docs/NEXTGEN_OPTIONS_props.md).
     std::string pickup_models="off";       // off|on
     std::string color_grading="off";       // off|subtle|gothic: per-realm SDR cinematic split-toning & contrast (3D gameplay only)
-    std::string select_3d_models="off";     // off|on: 3D heroes on the character-select screen (runtime/select3d)
+    std::string select_3d_models="off";     // no effect: the 3D heroes of the select screen come with scene_source, their models with character_models
     // HD world textures: the optional hd_textures pack beside the program (docs/HD_WORLD_TEXTURES.md); inert without the pack.
     std::string hd_world_textures="original"; // original|enhanced (inert without the pack)
     // HD HUD textures: the optional hd_hud pack (docs/HD_HUD_TEXTURES.md); only with the HUD drawn at output resolution.
@@ -274,6 +275,9 @@ struct PcSettings {
     // Play style (docs/console_play.md): home-game rules instead of the coin-op ones.
     bool console_saves=true;        // save heroes at quit, at pause and every minute in a level (the game's own commit)
     bool free_play=true;            // no coins: the I/O ASIC free-play bit is held set
+    // Per-profile overrides of the cabinet's Game Options. "cabinet" follows the operator's saved value.
+    std::string arcade_health_drain="cabinet",arcade_difficulty="cabinet",arcade_health_per_credit="cabinet";
+    std::string arcade_blood="cabinet",arcade_reduce_hints="cabinet",arcade_codes="cabinet",arcade_attract_audio="cabinet";
     float health_gold_cost=0.5f;    // gold per health point bought in free play (0: health is free, the arcade's free play)
     bool continue_countdown=false;  // off: the continue offer waits (Fight still counts it down to give up)
     bool ingame_notifications=false; // off: hide the arcade's central on-screen notification banners (turbo callouts, hints, tips, level-ups)

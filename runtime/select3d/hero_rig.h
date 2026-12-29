@@ -47,10 +47,9 @@ struct HeroFiles {
     std::string weapon;      // "WEAP_HOLD" or "WEAP_RED_HD1"
     std::string wrist;       // "R_WRIST", "RIGHTHAN", "RHEND"
 };
-HeroFiles hero_files(int cls, int colour, int level);
-// Offline tool only (gdl_select3d_tool --skin): a secret code character's model directory (G_PASSPORT_MODELS +0x10,
-// e.g. "sum" = players/wiz/sum, objects "WIZ_SUM...") replaces the colour model of the base classes 0..7. "" = off.
-void set_skin_override(const std::string& dir);
+// skin: a secret code character's model directory (G_PASSPORT_MODELS +0x10,
+// e.g. "sum" = players/wiz/sum, objects "WIZ_SUM...") replaces the colour model of the base classes 0..7. "" = none.
+HeroFiles hero_files(int cls, int colour, int level, const std::string& skin = {});
 
 // Key-frame track decode as AtreePoseDecode does it, from a reset pose, for one frame (fractional frames interpolate).
 // keys: the track's bit array then key records; flags/stride: AnimTrack +0 / +2. rot/pos/scale: out.
@@ -70,6 +69,7 @@ class HeroStore;
 class HeroRig {
 public:
     int cls = 0, colour = 0, level = 0;
+    std::string skin;                  // hero_files()
     bool ok = false;
     std::string error;
     int model = -1;
@@ -105,7 +105,7 @@ public:
     scene::GuestRam guest() const { return scene::GuestRam(ram_.data()); }
     // Loads (or returns the cached) hero of a class in a player colour at a level. Player slot p (0..3) gets the
     // player record that marks it as a hero. Null on failure (error()).
-    HeroRig* hero(FileSource& files, int cls, int colour, int level);
+    HeroRig* hero(FileSource& files, int cls, int colour, int level, const std::string& skin = {});
     // Build an exact monster tree in this store's private RAM. No guest enemy slots.
     bool monster(FileSource& files, HeroRig& rig, const std::string& dir, const std::string& tree);
     // The player record p points at this rig (only one rig per slot is a "hero" for the character shading).
@@ -113,6 +113,7 @@ public:
     // Poses the rig: sequence seq at a fractional frame (wrapped / clamped by the caller), placed by `placement`
     // (the player node's local matrix).
     void pose(HeroRig& rig, int seq, float frame, const Mat34& placement);
+    void salute(const HeroRig& rig, float chest, float head, float turn);
     // Shows a new performance in place of the arcade pose just written (runtime/scene/hero_perform.h): `clock` is the state of
     // the clip pose() was called with, `slot` keeps the memory of one hero between calls. False: the arcade pose stays.
     // In hero_rig_perform.cpp, for the programs that use it.
@@ -122,11 +123,14 @@ public:
     void collect(const HeroRig& rig, const Mat34& view, const Mat34& cam, std::vector<scene::SceneObject>& out) const;
     const std::string& error() const { return error_; }
     size_t heap_used() const { return heap_ - kHeapBase; }
+    // No room for some more heroes: the owner starts a new store (and its renderer forgets the models of this one).
+    bool nearly_full() const { return heap_used() > (kHeapEnd - kHeapBase) / 4 * 3 || node_next_ - kNodeBase > (kNodeEnd - kNodeBase) / 4 * 3 || models_ > 200; }
     // Every rig built so far (a model per class / colour / ten levels).
     size_t rig_count() const { return rigs_.size(); }
 
-    static constexpr uint32_t kHeapBase = 0x80300000u, kHeapEnd = 0x807F0000u;
-    static constexpr uint32_t kNodeBase = 0x80290000u, kNodeEnd = 0x802F0000u;
+    static constexpr uint32_t kAbove = scene::kGuestRamSize - 0x800000u;       // behind a level's own memory (hero_view), else 0
+    static constexpr uint32_t kHeapBase = kAbove + 0x80300000u, kHeapEnd = kAbove + 0x807F0000u;
+    static constexpr uint32_t kNodeBase = kAbove + 0x80290000u, kNodeEnd = kAbove + 0x802F0000u;
 private:
     std::vector<uint8_t> ram_;
     uint32_t heap_ = kHeapBase, node_next_ = kNodeBase;

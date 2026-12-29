@@ -2,6 +2,7 @@
 #include "achievements.h"
 #include "rl_client.h"
 
+#include "../move_file_retry.h"
 #include "../perf_hub.h"
 #include <algorithm>
 #include <atomic>
@@ -19,6 +20,11 @@
 #include <sstream>
 #include <thread>
 #include <utility>
+#ifndef _WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace gdl::achievements {
 
@@ -118,15 +124,69 @@ int64_t unix_now() {
 bool write_file(const std::string &file, const std::string &text) {
     const auto path = std::filesystem::u8path(file);
     std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
+    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), ec);
     auto temp = path;
     temp += ".tmp";
     {
         std::ofstream out(temp, std::ios::binary | std::ios::trunc);
         out << text;
+        out.flush();
         out.close(); // Buffered errors can first appear when flushing on close.
         if (!out) {
             std::cerr << "Achievements: cannot write " << temp.string() << std::endl;
+            std::filesystem::remove(temp, ec);
+            return false;
+        }
+    }
+#ifdef _WIN32
+    {
+        HANDLE h = INVALID_HANDLE_VALUE;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            h = CreateFileW(temp.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE) break;
+            const DWORD err = GetLastError();
+            if (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION && err != ERROR_LOCK_VIOLATION) break;
+            Sleep(25);
+        }
+        if (h == INVALID_HANDLE_VALUE) {
+            const std::error_code err(int(GetLastError()), std::system_category());
+            std::cerr << "Achievements: cannot flush " << temp.string() << ": " << err.message() << std::endl;
+            std::filesystem::remove(temp, ec);
+            return false;
+        }
+        const bool flushed = FlushFileBuffers(h) != 0;
+        const DWORD ferr = flushed ? ERROR_SUCCESS : GetLastError();
+        CloseHandle(h);
+        if (!flushed) {
+            const std::error_code err(int(ferr), std::system_category());
+            std::cerr << "Achievements: cannot flush " << temp.string() << ": " << err.message() << std::endl;
+            std::filesystem::remove(temp, ec);
+            return false;
+        }
+    }
+    if (!gdl::move_file_retrying(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const std::error_code err(int(GetLastError()), std::system_category());
+        std::cerr << "Achievements: cannot save " << path.string() << ": " << err.message() << std::endl;
+        std::filesystem::remove(temp, ec);
+        return false;
+    }
+#else
+    {
+        int fd = -1;
+        do { fd = ::open(temp.c_str(), O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+        if (fd < 0) {
+            const std::error_code err(errno, std::generic_category());
+            std::cerr << "Achievements: cannot flush " << temp.string() << ": " << err.message() << std::endl;
+            std::filesystem::remove(temp, ec);
+            return false;
+        }
+        int r = 0;
+        do { r = ::fsync(fd); } while (r != 0 && errno == EINTR);
+        const int ferr = r == 0 ? 0 : errno;
+        ::close(fd);
+        if (r != 0) {
+            const std::error_code err(ferr, std::generic_category());
+            std::cerr << "Achievements: cannot flush " << temp.string() << ": " << err.message() << std::endl;
             std::filesystem::remove(temp, ec);
             return false;
         }
@@ -137,6 +197,7 @@ bool write_file(const std::string &file, const std::string &text) {
         std::filesystem::remove(temp, ec);
         return false;
     }
+#endif
     return true;
 }
 
@@ -159,7 +220,7 @@ public:
     // Every key unlocked so far: sent again whenever the launcher (re)connects (an unlock fires once).
     void unlocked(const std::string &key) {
         std::lock_guard lock(m_);
-        unlocked_.push_back(key);
+        if (std::find(unlocked_.begin(), unlocked_.end(), key) == unlocked_.end()) unlocked_.push_back(key);
     }
     void event(const std::string &key, uint64_t frame) {
         std::lock_guard lock(m_);
@@ -245,6 +306,10 @@ private:
                     }
                 }
                 if (!resent) for (const auto &[key, f] : events) launcher.event("ach_" + key, f);
+                launcher.pump();
+            } else if (wanted && launcher.connected() && !events.empty()) {
+                // Flush unlocks queued right before shutdown so they are not lost when stopping the thread.
+                for (const auto &[key, f] : events) launcher.event("ach_" + key, f);
                 launcher.pump();
             }
             lock.lock();
@@ -360,10 +425,12 @@ struct Tracker::State {
     // ---- persistence: simple key=value lines ----
     // False: the file is there but cannot be read now (another program, such as a backup or cloud client, holds it).
     bool load_file() {
-        std::ifstream in(std::filesystem::u8path(file));
+        const auto p = std::filesystem::u8path(file);
+        std::ifstream in(p, std::ios::binary);
         if (!in) {
             std::error_code ec;
-            return file.empty() || !std::filesystem::exists(std::filesystem::u8path(file), ec);
+            const bool exists = std::filesystem::exists(p, ec);
+            return file.empty() || (!ec && !exists);
         }
         std::string line;
         auto u64 = [](const std::string &v) { return uint64_t(std::strtoull(v.c_str(), nullptr, 0)); };
@@ -398,7 +465,7 @@ struct Tracker::State {
                 }
             }
         }
-        return true;
+        return !in.bad();
     }
     // The file could not be read at start: read it now and add this session's totals to it. Writing without that would
     // replace everything the player has earned with this session alone.
@@ -719,7 +786,7 @@ void Tracker::poll(const ReadWord &read) {
             if (((in_game >> p) & 1u) && std::isfinite(h) && h > 0.0f && h < 50.0f) s.unlock_id(16, frame);
         }
         const float elapsed = now - s.level_start;
-        if (!s.level_hit && elapsed >= 60.0f) s.unlock_id(27, frame);
+        if (!s.level_hit && !s.level_fall && elapsed >= 60.0f) s.unlock_id(27, frame);
         if (s.level_type < 0 && realm >= 1 && realm <= 11 && elapsed > 5.0f && elapsed <= 120.0f) s.unlock_id(38, frame);
         if (s.level_type >= kBossFirst && s.level_type <= kBossLast) {
             const uint32_t bit = 1u << (s.level_type - kBossFirst);

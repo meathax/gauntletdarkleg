@@ -25,7 +25,10 @@
 namespace gdl::scene {
 
 inline constexpr uint32_t kGuestBase = 0x80000000u;
-inline constexpr uint32_t kGuestRamSize = 0x800000u;
+#ifndef GDL_GUEST_RAM_SIZE          // hero_view keeps its heroes behind the memory of a level (tools/hero_studio/next)
+#define GDL_GUEST_RAM_SIZE 0x800000u
+#endif
+inline constexpr uint32_t kGuestRamSize = GDL_GUEST_RAM_SIZE;
 
 // 3x4 matrix as the engine stores it: X basis [0..2], Y basis [3..5], Z basis [6..8],
 // translation [9..11]. p_out = X*x + Y*y + Z*z + T.
@@ -274,6 +277,9 @@ struct SceneHero {
     float transport_dest[3] = {};  // +0x8DC EN_PL_DEST: destination world position of the active transport
     int16_t exit_timer = 0;        // +0x1AE exit_timer: level-exit portal countdown (50..0)
     uint8_t performed = 0;         // the body shows a motion of the port (BodyMotion), not the arcade's clip
+    char clip[17] = {};            // the clip the arcade plays (AnimState at +0x60), for the first-person viewmodel
+    uint32_t clip_play = 0;        // changes when a clip starts
+    float clip_end = 0;            // when it ends, on the clock of SceneState::game_time
 };
 
 // One joint of a player's body, whether or not the game draws it now. The game hides single joints (the arm under a
@@ -323,6 +329,8 @@ struct SceneFrame {
     bool heroes_valid = false;
     int first_person_slot = -1;  // display only, show this hero's arms and equipment
     Mat34 first_person_view{}; // one shared world-to-view transform for the original pose
+    float first_person_zoom = 0; // display only: focal length of the viewmodel's lens against that of a whole picture
+    float first_person_lift = 0; // display only: how far up the hands are moved, in halves of the picture's height
     std::vector<HeroPart> hero_rig;        // every joint of every player's body; like `heroes` not part of recorded streams
     // G_ITEMS_FROZEN 0x8021CC6C: non-zero (the player state, 1) while a playing player holds the STOP TIME power-up (power
     // kind 9, flag 8 -> +0xFC bit 8; GameMiscPerFrame 0x800148E8). Creatures only animate, spawns are refused with the

@@ -115,6 +115,10 @@ struct State {
 
 namespace detail {
 
+// Use plain IEEE-754 single-precision sqrt(a*a + b*b) instead of std::hypot so
+// cross-OS lockstep netplay (Windows, Linux, macOS) never diverges by 1 ULP.
+inline float hypot2(float a, float b) { return std::sqrt(a * a + b * b); }
+
 inline bool valid_ram_addr(uint32_t addr, size_t bytes, size_t ram_size, size_t &off) {
     if ((addr & 0xC0000000u) != 0x80000000u) return false;
     off = size_t(addr & 0x1FFFFFFFu);
@@ -190,12 +194,12 @@ inline WorldBoundary read_world_boundary(
     float mvx, float mvz, float wx, float wz)
 {
     WorldBoundary wb{};
-    const float mv_len = std::hypot(mvx, mvz);
+    const float mv_len = hypot2(mvx, mvz);
     const uint32_t wall = read_u32(ram, ram_size, player + kPlWallOff);
     if (wall != 0) {
         const float wnx0 = read_f32(ram, ram_size, kWallNormalAddr);
         const float wnz0 = read_f32(ram, ram_size, kWallNormalAddr + 8u);
-        const float wlen = std::hypot(wnx0, wnz0);
+        const float wlen = hypot2(wnx0, wnz0);
         if (std::isfinite(wlen) && wlen > 1e-4f) {
             wb.has_wall = true;
             wb.wnx = wnx0 / wlen;
@@ -204,7 +208,7 @@ inline WorldBoundary read_world_boundary(
     }
     const float bx = mvx - wx;
     const float bz = mvz - wz;
-    const float blen = std::hypot(bx, bz);
+    const float blen = hypot2(bx, bz);
     if (std::isfinite(blen) && blen > 1e-3f) {
         const float bnx = bx / blen;
         const float bnz = bz / blen;
@@ -291,7 +295,7 @@ inline void apply_other_creatures_guard(
         if (ndx * ndx + ndz * ndz >= r * r) continue;
         const float rx = px - cx;
         const float rz = pz - cz;
-        const float rlen = std::hypot(rx, rz);
+        const float rlen = hypot2(rx, rz);
         if (!(rlen > 1e-4f)) continue;
         const float nx = rx / rlen;
         const float nz = rz / rlen;
@@ -313,8 +317,8 @@ inline void apply_other_creatures_guard(
 
 inline Vec2 finalize_slide(float mvx, float mvz, float sx, float sz) {
     if (!std::isfinite(sx) || !std::isfinite(sz)) return {0.0f, 0.0f};
-    const float slen = std::hypot(sx, sz);
-    const float mlen = std::hypot(mvx, mvz);
+    const float slen = hypot2(sx, sz);
+    const float mlen = hypot2(mvx, mvz);
     if (slen < 1e-5f || mlen < 1e-5f) return {0.0f, 0.0f};
     if (slen > mlen) {
         const float k = mlen / slen;
@@ -344,7 +348,7 @@ inline Vec2 compute_creature_slide(
 
     const float rx = px - cx;
     const float rz = pz - cz;
-    const float rlen = std::hypot(rx, rz);
+    const float rlen = detail::hypot2(rx, rz);
     float sx = mvx, sz = mvz;
     float pnx = 0.0f, pnz = 0.0f;
     bool has_primary = false;
@@ -399,7 +403,7 @@ inline Vec2 compute_critter_slide(
         if (ndx * ndx + ndz * ndz >= r_block * r_block) return true;
         const float rx = px - cx;
         const float rz = pz - cz;
-        const float rlen = std::hypot(rx, rz);
+        const float rlen = detail::hypot2(rx, rz);
         if (!(rlen > 1e-4f)) return true; // dead center overlap: allow escape
         const float nx = rx / rlen;
         const float nz = rz / rlen;

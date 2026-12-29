@@ -35,7 +35,7 @@
     static constexpr size_t kSeatChunk=1000;
     std::vector<uint8_t> sync_seats;std::map<size_t,size_t> sync_seat_chunks; // guest: table so far, offset -> bytes
     std::unordered_map<std::string,uint64_t> sync_first_begin; // host: first Begin sent to each guest
-    std::unordered_map<std::string,bool> sync_kicked;
+    std::unordered_map<std::string,KickTry> sync_kicked;
     std::unordered_map<std::string,uint64_t> sync_sent_done; // host: when each guest reported the last checkpoint byte
     std::unordered_map<std::string,size_t> sync_unacked; // host: unacknowledged chunks per guest at the last pump (progress)
     size_t sync_received=0;                              // guest: checkpoint bytes at the last pump (progress)
@@ -112,6 +112,9 @@
         seat_commands.clear();seat_table_owner.clear();seat_table_seen=0;
         guest_seats.clear();apply_guest_seats();
         syncing=sync_guest_ready=sync_captured=sync_failed=false;
+        clock_nudge_us.store(0,std::memory_order_relaxed);
+        backlog_ticks.store(0,std::memory_order_relaxed);
+        caught_up.store(false,std::memory_order_relaxed);
         sync_state.clear();sync_receiver.clear();sync_offsets.clear();sync_ready.clear();sync_resumed.clear();
         sync_headers.clear();sync_accepted.clear();sync_early_inputs.clear();
         sync_roster_key.clear();applied_roster_key.clear();sync_authority.clear();sync_ready_next=0;sync_ready_hash=0;
@@ -233,9 +236,10 @@
             if(at>total||count>total-at||(count==0&&total!=0))return;
             if(sync_seats.size()!=total){sync_seats.assign(total,0);sync_seat_chunks.clear();}
             std::copy(packet.payload.begin()+4,packet.payload.end(),sync_seats.begin()+std::ptrdiff_t(at));
-            sync_seat_chunks[at]=count;
-            size_t have=0;for(const auto& [start,n]:sync_seat_chunks)have+=n;
-            if(have<total)return;
+            auto& entry=sync_seat_chunks[at];entry=std::max(entry,count);
+            size_t covered=0;
+            for(const auto& [start,n]:sync_seat_chunks){if(start>covered)break;covered=std::max(covered,start+n);}
+            if(covered<total)return;
             if(total&&seat_sink)seat_sink(sync_seats);
             sync_finish();
         }
@@ -283,6 +287,10 @@
         if(!syncing)return;
         // A slow link is not a dead one: the timeout counts from the last checkpoint bytes received.
         if(!hosting_unlocked()&&sync_receiver.size()!=sync_received){sync_received=sync_receiver.size();sync_started=now;}
+        // Nor is a guest that has loaded the state late because another one is still receiving it: while the host's link
+        // answers, the host's own timeouts decide who holds up the party.
+        if(!hosting_unlocked()&&sync_guest_ready)
+            if(const auto link=links.find(owner);link!=links.end()&&now<link->second.last_heard+kHostTimeoutMs)sync_started=now;
         if(now-sync_started>kSyncTimeoutMs&&!sync_failed){
             sync_failed=true;error="Party synchronization timed out";notify(error,Kind::Warning);
             if(hosting_unlocked()&&sync_captured) {
@@ -334,46 +342,64 @@
         bool all_ready=true;
         // A timeout can kick a peer and refresh the live roster mid-loop.
         const auto recipients=roster_entries();
+        // Pass 1: Begin handshakes and liveness kicks are never starved by another guest's bulk data transfer.
+        auto kick_with_retry=[&](const std::string& id,const std::string& message){
+            auto it=sync_kicked.find(id);
+            if(it==sync_kicked.end()) {
+                sync_kicked[id]={now,1};
+                notify(message,Kind::Warning);
+                transport_kick(id);
+            } else if(now>=it->second.at+kKickRetryMs) {
+                it->second.at=now;++it->second.count;
+                transport_kick(id);
+            }
+        };
+        std::vector<std::string> bulk_peers;
         for(const auto& m:recipients) {
             if(m.local)continue;
             all_ready&=sync_ready.count(m.id)!=0;
             if(!sync_accepted.count(m.id)) {
-                if(budget&&(!sync_headers.count(m.id)||now-sync_headers[m.id]>=1000)&&sync_send(m.id,SyncMessage::Begin,0,{sync_roster_key.begin(),sync_roster_key.end()})) {
-                    sync_headers[m.id]=now;--budget;
+                if((!sync_headers.count(m.id)||now-sync_headers[m.id]>=1000)&&sync_send(m.id,SyncMessage::Begin,0,{sync_roster_key.begin(),sync_roster_key.end()})) {
+                    sync_headers[m.id]=now;
                     if(!sync_first_begin.count(m.id))sync_first_begin[m.id]=now;
                 }
                 // A guest that never answers Begin must not hold everyone paused for the whole sync timeout.
                 const auto first=sync_first_begin.find(m.id);
-                if(first!=sync_first_begin.end()&&now-first->second>=kSyncAcceptMs&&!sync_kicked.count(m.id)) {
-                    sync_kicked[m.id]=true;
-                    notify(member_name(m.id)+" is not responding - removed from the party",Kind::Warning);
-                    transport_kick(m.id);
+                if(first!=sync_first_begin.end()&&now-first->second>=kSyncAcceptMs) {
+                    kick_with_retry(m.id,member_name(m.id)+" is not responding - removed from the party");
                 }
                 continue;
             }
-            auto found=sync_offsets.find(m.id);
-            if(found==sync_offsets.end()) {
-                found=sync_offsets.emplace(m.id,0).first;
-            }
-            auto& offset=found->second;
-            const auto offset_before=offset;
-            while(budget&&offset<sync_state.size()&&transport_bulk_ready(m.id)) {
+            if(!sync_offsets.count(m.id))sync_offsets.emplace(m.id,0);
+            bulk_peers.push_back(m.id);
+        }
+        // Pass 2: schedule bulk Data chunks round-robin across all accepted guests so slot 1 never starves slots 2-3.
+        std::unordered_map<std::string,size_t> offset_before;
+        for(const auto& id:bulk_peers)offset_before[id]=sync_offsets[id];
+        bool progressed=true;
+        while(budget&&progressed) {
+            progressed=false;
+            for(const auto& id:bulk_peers) {
+                if(!budget)break;
+                auto& offset=sync_offsets[id];
+                if(offset>=sync_state.size()||!transport_bulk_ready(id))continue;
                 const auto count=std::min<size_t>(1100,sync_state.size()-offset);
-                if(!sync_send(m.id,SyncMessage::Data,offset,{sync_state.begin()+offset,sync_state.begin()+offset+count}))break;
-                offset+=count;--budget;
+                if(!sync_send(id,SyncMessage::Data,offset,{sync_state.begin()+offset,sync_state.begin()+offset+count}))continue;
+                offset+=count;--budget;progressed=true;
             }
+        }
+        for(const auto& id:bulk_peers) {
+            const auto offset=sync_offsets[id];
             // A slow link is not a dead one: while chunks keep leaving and being acknowledged, the sync is alive.
-            const auto unacked=transport_unacknowledged(m.id);
-            if(offset!=offset_before||unacked!=sync_unacked[m.id]){sync_unacked[m.id]=unacked;sync_started=now;}
+            const auto unacked=transport_unacknowledged(id);
+            if(offset!=offset_before[id]||unacked!=sync_unacked[id]){sync_unacked[id]=unacked;sync_started=now;}
             // The whole state has arrived (the guest said so: queued or sent is not arrived) and the guest answered Begin, yet it never reports Ready (its restore
             // hung): remove it rather than hold the party for the rest of the sync timeout.
-            if(offset>=sync_state.size()&&sync_arrived[m.id]>=sync_state.size()&&!sync_ready.count(m.id)) {
-                auto& done=sync_sent_done[m.id];
+            if(offset>=sync_state.size()&&sync_arrived[id]>=sync_state.size()&&!sync_ready.count(id)) {
+                auto& done=sync_sent_done[id];
                 if(!done)done=std::max<uint64_t>(1,now);
-                else if(now-done>=kSyncReadyMs&&!sync_kicked.count(m.id)) {
-                    sync_kicked[m.id]=true;
-                    notify(member_name(m.id)+" could not load the game - removed from the party",Kind::Warning);
-                    transport_kick(m.id);
+                else if(now-done>=kSyncReadyMs) {
+                    kick_with_retry(id,member_name(id)+" could not load the game - removed from the party");
                 }
             }
         }

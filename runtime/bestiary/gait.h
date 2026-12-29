@@ -292,6 +292,7 @@ inline void widen(Model& m,float gain) {
 inline void fit(Model& m,float scale) {
     const Form& f=roster[m.id];
     auto& move=m.clips[size_t(Motion::Move)];
+    if(f.family==Reaper)return; // hovers
     if(f.family==Imp) { // they fly, and their throwers have no clip for it: lean into it
         if(f.specialist()) {
             move=m.clip(Motion::Idle);
@@ -306,7 +307,8 @@ inline void fit(Model& m,float scale) {
     if(m.stride<1.2f) {m.stride=0;return;} // the High Sorcerer's robe glides
     // A run is twice as fast as a walk. Shorter steps than this would have to
     // spin to keep up.
-    const float cycle=m.stride*scale*move.duration(),gain=std::min(1.6f,4.6f/cycle);
+    // The bear among the golems plods. The other big ones step out as they are.
+    const float cycle=m.stride*scale*move.duration(),gain=std::min(f.big()?2.05f:1.6f,(f.big()?7.2f:4.6f)/cycle);
     if(gain>1.08f) {
         widen(m,gain);
         m.stride=stride(m,move);

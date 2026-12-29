@@ -895,6 +895,22 @@ void SceneCapture::capture(const uint8_t* ram, SceneFrame& f, bool include_culle
     rebuild_draw_order(f);
 }
 
+// The clip of a player's AnimState (+0x60; the fields as in hero_perform.cpp) and when it ends.
+static void read_clip(const GuestRam& s, uint32_t rec, float clock, SceneHero& h) {
+    const uint32_t anim = rec + 0x60u, seqs = s.u32(anim);
+    const int seq = s.s16(anim + 0x0E), clips = s.s16(anim + 0x0C);
+    if (seq < 0 || seq >= clips || !s.ok(seqs, uint32_t(clips) * 0x30u)) return;
+    std::memcpy(h.clip, s.ptr(seqs + uint32_t(seq) * 0x30u), 16);
+    float tick = s.f32(anim + 0x2C) / 30;
+    if (!(tick > 1e-3f) || !(tick < 1)) tick = 1 / 30.f;
+    const float frames = float(s.s16(anim + 0x10)), start = s.f32(anim + 0x20), blend_end = s.f32(anim + 0x24), now = s.f32(anim + 0x30);
+    const float left = now < blend_end ? blend_end - now + (frames - .5f) * tick : std::max(0.f, (frames - .5f) * tick - (now - start));
+    uint32_t bits;
+    std::memcpy(&bits, &start, 4);
+    h.clip_play = bits * 2654435761u + uint32_t(seq);
+    h.clip_end = clock + (std::isfinite(left) ? std::min(left, 30.f) : 0.f);
+}
+
 // special_fx: the four player records (read-only; docs/EFFECTS_OVERHAUL_PLAN.md 6.1).
 void SceneCapture::read_heroes(const GuestRam& s, SceneFrame& f) {
     constexpr uint32_t kPlayers = 0x8021E3F0u, kStride = 0x964u;
@@ -944,6 +960,7 @@ void SceneCapture::read_heroes(const GuestRam& s, SceneFrame& f) {
         if (!(h.rage == h.rage)) h.rage = 0.0f;
         for (int k = 0; k < 3; ++k) if (!std::isfinite(h.transport_dest[k])) h.transport_dest[k] = 0.0f;
         h.performed = motion_ && (motion_->active() >> p & 1u) ? 1 : 0;
+        read_clip(s, a, f.state.game_time, h);
     }
     f.heroes_valid = true;
     f.items_frozen = s.ok(0x8021CC6Cu) ? s.i32(0x8021CC6Cu) : 0;

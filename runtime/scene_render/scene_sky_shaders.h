@@ -242,15 +242,38 @@ float wb_fbm(float2 p, int oct) {
     [loop] for (int i = 0; i < oct; ++i) { s += a * sky_vn2(p); n += a; p = float2(p.x * 1.73 + p.y * 1.02, p.y * 1.73 - p.x * 1.02) + 7.31; a *= 0.5; }
     return s / n;
 }
+// The two mask planes end here. The following 128 x 128 entries hold
+// neighbouring pairs of cloud seeds. Animation moves the sample, not the seeds.
+uint wb_cell_base() {
+    const uint w = (uint)rtsize.x, h = (uint)rtsize.y;
+    return 19u + ((w + 63u) >> 6) * ((h + 63u) >> 6) + 2u * ((w + 127u) >> 7) * h;
+}
+float2 wb_seed(float2 c) {
+    return float2(sky_hash3(float3(c, 1.3)), sky_hash3(float3(c, 5.7)));
+}
 // billow cells: 1 - distance to the nearest of one jittered point per cell (inverted Worley): round domes with creases between
 float wb_cell(float2 p) {
     const float2 i = floor(p), f = p - i;
     float d = 8.0;
+    // Six table loads replace eighteen hashes per march sample. Outside
+    // this region (including distant free cameras), keep the analytic field.
+    [branch] if (all(abs(i) <= 63.0) && i.y < 63.0) {
+        const uint base = wb_cell_base() + (uint)(i.y + 64.0) * 128u + (uint)(i.x + 64.0);
+        [unroll] for (int y = -1; y <= 1; ++y) {
+            const uint row = base + y * 128;
+            const float4 pair = skylut[row - 1u];
+            const float2 a = float2(-1, y) + pair.xy * 0.8 + 0.1 - f;
+            const float2 b = float2(0, y) + pair.zw * 0.8 + 0.1 - f;
+            const float2 c = float2(1, y) + skylut[row].zw * 0.8 + 0.1 - f;
+            d = min(d, min(dot(a, a), min(dot(b, b), dot(c, c))));
+        }
+        return 1.0 - sqrt(d);
+    }
     [unroll] for (int oy = -1; oy <= 1; ++oy)
         [unroll] for (int ox = -1; ox <= 1; ++ox) {
             const float2 o = float2(ox, oy);
             const float2 c = i + o;
-            const float2 r = o + float2(sky_hash3(float3(c, 1.3)), sky_hash3(float3(c, 5.7))) * 0.8 + 0.1 - f;
+            const float2 r = o + wb_seed(c) * 0.8 + 0.1 - f;
             d = min(d, dot(r, r));
         }
     return 1.0 - sqrt(d);
@@ -837,7 +860,7 @@ void sky_aerial_empty_begin(float4 pos, int2 px, out float3 d, out float a, out 
                 const int2 lo = int2(window.xy), hi = int2(window.zw) - 1;
                 const float nbd = max(max(scene_depth(clamp(px + int2(1, 0), lo, hi)), scene_depth(clamp(px - int2(1, 0), lo, hi))),
                                       max(scene_depth(clamp(px + int2(0, 1), lo, hi)), scene_depth(clamp(px - int2(0, 1), lo, hi))));
-                if (nbd > 0.0) fill = edge.y;
+                if (nbd > 0.0 || scene_depth(px) > 0.0) fill = edge.y;
             }
         }
         if (a <= 0.0 && fill <= 0.0) discard;
@@ -930,16 +953,19 @@ bool sky_open_void(int2 q) {
     const uint c = ((uint)q.x >> 5) & 3u;
     return (((c == 0u ? w.x : (c == 1u ? w.y : (c == 2u ? w.z : w.w))) >> ((uint)q.x & 31u)) & 1u) != 0u;
 }
-// map-edge fade (sky_aerial_surface_begin): Vogel disc of 32 taps, per tap (i * 2.3999632, sqrt((i + 0.5) / 32)) as float32
+// map-edge fade (sky_aerial_surface_begin): precomputed (cos(ang), sin(ang)) * rad vectors rotated by one per-pixel 2x2 sincos
+static const float2 kSkyEdgePre[8] = {
+    float2(0.95, 0.0), float2(0.67175142, 0.67175147), float2(0.0, 0.95), float2(-0.67175152, 0.67175137),
+    float2(-0.5, 0.0), float2(-0.35355333, -0.35355346), float2(0.0, -0.5), float2(0.35355348, -0.35355330)};
 static const float2 kSkyEdgeDisc[32] = {
-    float2(0, 0.125), float2(2.39996314, 0.216506347), float2(4.79992628, 0.279508501), float2(7.19988918, 0.330718905),
-    float2(9.59985256, 0.375), float2(11.9998159, 0.41457811), float2(14.3997784, 0.450693905), float2(16.7997417, 0.484122932),
-    float2(19.1997051, 0.515388191), float2(21.5996685, 0.54486239), float2(23.9996319, 0.572821975), float2(26.3995953, 0.59947896),
-    float2(28.7995567, 0.625), float2(31.1995201, 0.649519026), float2(33.5994835, 0.673145592), float2(35.9994469, 0.695970535),
-    float2(38.3994102, 0.718070328), float2(40.7993736, 0.73951), float2(43.199337, 0.76034534), float2(45.5993004, 0.780624747),
-    float2(47.9992638, 0.800390542), float2(50.3992271, 0.819679797), float2(52.7991905, 0.838525474), float2(55.1991539, 0.85695684),
-    float2(57.5991135, 0.875), float2(59.9990768, 0.892678559), float2(62.3990402, 0.910013735), float2(64.7990036, 0.927024782),
-    float2(67.198967, 0.943729281), float2(69.5989304, 0.960143209), float2(71.9988937, 0.976281226), float2(74.3988571, 0.992156744)};
+    float2(0.125, 0.0), float2(-0.15964504, 0.14624794), float2(0.024436216, -0.27843827), float2(0.20122226, 0.26245876),
+    float2(-0.36926756, -0.065318187), float2(0.34980243, -0.22251575), float2(-0.117002, 0.43524192), float2(-0.22313574, -0.42963408),
+    float2(0.48411516, 0.17679795), float2(-0.50364105, 0.20789586), float2(0.24278814, -0.51882456), float2(0.17941456, 0.57200124),
+    float2(-0.54075712, -0.31337955), float2(0.63436947, -0.13946461), float2(-0.38714562, 0.55067529), float2(-0.089439963, -0.6901996),
+    float2(0.54907198, 0.462758), float2(-0.73887846, 0.030555318), float2(0.53895484, -0.53633262), float2(-0.036057745, 0.77979154),
+    float2(-0.5128179, -0.61452649), float2(0.81235966, 0.10930133), float2(-0.68831033, 0.47890907), float2(0.18808549, -0.83606151),
+    float2(0.43503381, 0.75919074), float2(-0.85044861, -0.27131561), float2(0.82610211, -0.3816809), float2(-0.35788752, 0.85515585),
+    float2(-0.31940807, -0.88803349), float2(0.84990902, 0.44668743), float2(-0.94403442, 0.24884535), float2(0.53659504, -0.83453027)};
 // Surfaces, first half: aerial perspective, backdrop filter, clouds, and the weights of the replaced cloud-sea card (wb_r) and
 // the map-edge fade (ef) with the ray (vray) whose colour beyond the map they take.
 void sky_aerial_surface_begin(float4 pos, int2 px, float dz, out float4 air, out float w, out float4 cl, out float3 src, out float keep,
@@ -1123,24 +1149,27 @@ void sky_aerial_surface_begin(float4 pos, int2 px, float dz, out float4 air, out
         if (fw > 0.0) {
             const float rot_f = frac(52.9829189 * frac(dot(pos.xy, float2(0.06711056, 0.00583715))));
             const float rot = rot_f * 6.2831853;
+            float sr, cr;
+            sincos(rot, sr, cr);
+            const float scale = edge.z * rs;
+            const int2 lo = int2(window.xy), hi = int2(window.zw) - 1;
             // cheap pre-test: 8 taps on two rings; a pixel with no empty tap is nowhere near the edge and skips the 32 below
             bool near_void = false;
             [unroll] for (int j = 0; j < 8; ++j) {
-                const float ang = j * 0.7853982 + rot;
-                const float rad = edge.z * rs * (j < 4 ? 0.95 : 0.5);
-                const int2 q = clamp(px + int2(round(float2(cos(ang), sin(ang)) * rad)), int2(window.xy), int2(window.zw) - 1);
+                const float2 d = kSkyEdgePre[j];
+                const float2 dir = float2(d.x * cr - d.y * sr, d.x * sr + d.y * cr);
+                const int2 q = clamp(px + int2(round(dir * scale)), lo, hi);
                 near_void = near_void || sky_open_void(q);
             }
             if (near_void) {
                 float sv = 0.0, sw = 0.0;
                 float2 cen = 0.0;
-                // a loop (32 unrolled copies cost FXC compile time); kSkyEdgeDisc holds the constants the unrolled copies folded
-                // (i * 2.3999632, sqrt(t)) and the angle keeps their form, so every tap lands on the same pixel as before
+                // a loop (32 unrolled copies cost FXC compile time); kSkyEdgeDisc holds precomputed (cos, sin) * sqrt(t) rotated by (cr, sr)
                 [loop] for (int i = 0; i < 32; ++i) {
                     const float t = (i + 0.5) / 32.0;
-                    const float ang = rot_f * 6.2831853 + kSkyEdgeDisc[i].x;     // i * 2.3999632 + rot
-                    const float rad = edge.z * rs * kSkyEdgeDisc[i].y;           // edge.z * rs * sqrt(t)
-                    const int2 q = clamp(px + int2(round(float2(cos(ang), sin(ang)) * rad)), int2(window.xy), int2(window.zw) - 1);
+                    const float2 d = kSkyEdgeDisc[i];
+                    const float2 dir = float2(d.x * cr - d.y * sr, d.x * sr + d.y * cr);
+                    const int2 q = clamp(px + int2(round(dir * scale)), lo, hi);
                     const float wt = 1.0 - 0.75 * t;
                     const float ev = sky_open_void(q) ? wt : 0.0;
                     sv += ev;
@@ -1204,8 +1233,8 @@ float4 sky_aerial_surface_end(float4 pos, float4 air, float w, float4 cl, float3
     return float4(src, 1.0 - keep);
 }
 
-// The aerial pass is two draws with the same blend, one entry point per kind of pixel: each pixel is drawn by exactly one of them
-// (the empty test is the same expression, negated), and both read the colour copy, never the target, so the picture is the one
+// The aerial pass is two draws with the same blend. The read-only reverse-Z test assigns each sample to exactly one of them
+// (zero is sky, positive is surface), and both read the colour copy, never the target, so the picture is the one
 // a single shader with both branches draws. As one shader (with sky_void inlined once or twice) FXC took minutes: its compile
 // time grows much faster than the shader's size. The two halves compile in a few seconds, side by side.
 bool sky_aerial_empty(float dz) {
@@ -1231,7 +1260,19 @@ bool sky_crack(int2 px, out float3 colour) {
             if (fb == 0 && all(qb >= lo) && all(qb <= hi) && scene_depth(qb) > 0.0) fb = s;
         }
         if (fa > 0 && fb > 0) {
-            const float3 ca = colour_tex.Load(int3(px + axes[k] * fa, 0)).rgb, cb = colour_tex.Load(int3(px - axes[k] * fb, 0)).rgb;
+            const int2 pa = px + axes[k] * fa, pb = px - axes[k] * fb;
+#ifdef SKY_MS
+            // A shallow silhouette can have covered sample zero on both sides.
+            // Resolved colours there contain the black clear and would draw a
+            // dark line across the uncovered samples. Only bridge solid banks.
+            uint width, height, samples;
+            depth_tex.GetDimensions(width, height, samples);
+            bool solid = true;
+            [loop] for (uint i = 1; i < samples; ++i)
+                solid = solid && depth_tex.Load(pa, i) > 0.0 && depth_tex.Load(pb, i) > 0.0;
+            if (!solid) continue;
+#endif
+            const float3 ca = colour_tex.Load(int3(pa, 0)).rgb, cb = colour_tex.Load(int3(pb, 0)).rgb;
             colour = (ca * fb + cb * fa) / float(fa + fb);     // the nearer side weighs more
             return true;
         }
@@ -1243,7 +1284,9 @@ bool sky_crack(int2 px, out float3 colour) {
 float4 PSSkyAerialEmpty(float4 pos : SV_Position) : SV_Target0 {
     if (!in_window(pos.xy)) discard;
     const int2 px = int2(pos.xy);
-    if (!sky_aerial_empty(scene_depth(px))) discard;    // a surface: PSSkyAerialSurface
+#ifndef SKY_MS
+    if (!sky_aerial_empty(scene_depth(px))) discard;
+#endif
 #ifndef SKY_PANORAMA
     if (edge.y > 0.0) {                                 // only where the horizon fill would paint the gap (lake levels keep their black art)
         float3 crack;
@@ -1268,8 +1311,17 @@ float4 PSSkyAerialSurface(float4 pos : SV_Position) : SV_Target0 {
 #else
     if (!in_window(pos.xy)) discard;
     const int2 px = int2(pos.xy);
-    const float dz = scene_depth(px);
-    if (sky_aerial_empty(dz)) discard;                  // empty: PSSkyAerialEmpty
+    float dz = scene_depth(px);
+#ifdef SKY_MS
+    // Sample zero can miss a silhouette. Shade once from a covered sample and let
+    // the read-only DSV restrict the blend to the surface's actual coverage.
+    if (dz <= 0.0) {
+        uint width, height, samples;
+        depth_tex.GetDimensions(width, height, samples);
+        [loop] for (uint i = 1; i < samples && dz <= 0.0; ++i) dz = depth_tex.Load(px, i);
+    }
+#endif
+    if (sky_aerial_empty(dz)) discard;
     float4 air, cl;
     float3 src, vray;
     float2 vpix;
@@ -1294,46 +1346,81 @@ groupshared uint g_sum[16][4];        // r, g, b (x 1023), count
 groupshared uint g_lit[4];            // luminance-squared weighted r, g, b and weight (x 4095): the lit band of the backdrop
 groupshared uint g_stat[6];           // samples with geometry, far samples, far samples above the horizon, far samples below, their height sum
 [numthreads(256, 1, 1)]
-void CSSkyMeasure(uint tid : SV_GroupIndex) {
+void CSSkyMeasure(uint tid : SV_GroupIndex, uint3 gid : SV_GroupID) {
+    if (gid.x != 0u) {
+        const uint k = (gid.x - 1u) * 256u + tid;
+        const float2 c = float2(k & 127u, k >> 7) - 64.0;
+        skyout[wb_cell_base() + k] = float4(wb_seed(c), wb_seed(c + float2(1, 0)));
+        return;
+    }
     if (tid < 16) { g_sum[tid][0] = 0; g_sum[tid][1] = 0; g_sum[tid][2] = 0; g_sum[tid][3] = 0; }
     if (tid < 4) g_lit[tid] = 0;
     if (tid < 6) g_stat[tid] = 0;
     GroupMemoryBarrierWithGroupSync();
     const uint gw = 96, gh = 54;
+    uint l_stat0 = 0, l_stat1 = 0, l_stat2 = 0, l_stat3 = 0, l_stat5 = 0;
+    int l_stat4 = 0;
+    uint l_lit0 = 0, l_lit1 = 0, l_lit2 = 0, l_lit3 = 0;
+    uint cur_bin = 16u, b_r = 0, b_g = 0, b_b = 0, b_n = 0;
     for (uint s = tid; s < gw * gh; s += 256) {
         const float2 uv = (float2(s % gw, s / gw) + 0.5) / float2(gw, gh);
         const float2 p = lerp(window.xy, window.zw, uv);
         const int2 px = int2(p);
         const float dz = scene_depth(px);
         if (dz <= 0.0) {
-            if (sky_ray(p).y > 0.02) InterlockedAdd(g_stat[5], 1);      // empty pixel above the horizon: the sky is on screen
+            if (sky_ray(p).y > 0.02) ++l_stat5;      // empty pixel above the horizon: the sky is on screen
             continue;
         }
-        InterlockedAdd(g_stat[0], 1);
+        ++l_stat0;
         const float3 vp = sky_view_dir(p) * (screen.z / dz);
         const float3 dw = float3(dot(v2w[0].xyz, vp), dot(v2w[1].xyz, vp), dot(v2w[2].xyz, vp));
         const float dist = length(dw);
         if (dist < backdrop.x) continue;
-        InterlockedAdd(g_stat[1], 1);
+        ++l_stat1;
         const float mu = dw.y / dist;
-        if (mu > 0.02) InterlockedAdd(g_stat[2], 1);
+        if (mu > 0.02) ++l_stat2;
         if (mu < -0.1) {                                     // far art below the horizon: height of the void surface (x 4, signed)
-            InterlockedAdd(g_stat[3], 1);
-            InterlockedAdd(g_stat[4], asuint((int)clamp((sky_camera().y + dw.y) * 4.0, -2.0e6, 2.0e6)));
+            ++l_stat3;
+            l_stat4 += (int)clamp((sky_camera().y + dw.y) * 4.0, -2.0e6, 2.0e6);
         }
         const float x = sign(mu) * sqrt(abs(mu));
         const uint bin = (uint)clamp(round((x + 1.0) * 7.5), 0.0, 15.0);
         const float3 c = saturate(colour_tex.Load(int3(px, 0)).rgb);
-        InterlockedAdd(g_sum[bin][0], (uint)(c.r * 1023.0 + 0.5));
-        InterlockedAdd(g_sum[bin][1], (uint)(c.g * 1023.0 + 0.5));
-        InterlockedAdd(g_sum[bin][2], (uint)(c.b * 1023.0 + 0.5));
-        InterlockedAdd(g_sum[bin][3], 1);
+        const uint cr = (uint)(c.r * 1023.0 + 0.5), cg = (uint)(c.g * 1023.0 + 0.5), cb = (uint)(c.b * 1023.0 + 0.5);
+        if (bin == cur_bin) {
+            b_r += cr; b_g += cg; b_b += cb; ++b_n;
+        } else {
+            if (b_n != 0u) {
+                InterlockedAdd(g_sum[cur_bin][0], b_r);
+                InterlockedAdd(g_sum[cur_bin][1], b_g);
+                InterlockedAdd(g_sum[cur_bin][2], b_b);
+                InterlockedAdd(g_sum[cur_bin][3], b_n);
+            }
+            cur_bin = bin; b_r = cr; b_g = cg; b_b = cb; b_n = 1u;
+        }
         const float l = dot(c, float3(0.2126, 0.7152, 0.0722));
         const float wl = l * l;
-        InterlockedAdd(g_lit[0], (uint)(c.r * wl * 4095.0 + 0.5));
-        InterlockedAdd(g_lit[1], (uint)(c.g * wl * 4095.0 + 0.5));
-        InterlockedAdd(g_lit[2], (uint)(c.b * wl * 4095.0 + 0.5));
-        InterlockedAdd(g_lit[3], (uint)(wl * 4095.0 + 0.5));
+        l_lit0 += (uint)(c.r * wl * 4095.0 + 0.5);
+        l_lit1 += (uint)(c.g * wl * 4095.0 + 0.5);
+        l_lit2 += (uint)(c.b * wl * 4095.0 + 0.5);
+        l_lit3 += (uint)(wl * 4095.0 + 0.5);
+    }
+    if (b_n != 0u) {
+        InterlockedAdd(g_sum[cur_bin][0], b_r);
+        InterlockedAdd(g_sum[cur_bin][1], b_g);
+        InterlockedAdd(g_sum[cur_bin][2], b_b);
+        InterlockedAdd(g_sum[cur_bin][3], b_n);
+    }
+    if (l_stat0 != 0u) InterlockedAdd(g_stat[0], l_stat0);
+    if (l_stat1 != 0u) InterlockedAdd(g_stat[1], l_stat1);
+    if (l_stat2 != 0u) InterlockedAdd(g_stat[2], l_stat2);
+    if (l_stat3 != 0u) { InterlockedAdd(g_stat[3], l_stat3); InterlockedAdd(g_stat[4], asuint(l_stat4)); }
+    if (l_stat5 != 0u) InterlockedAdd(g_stat[5], l_stat5);
+    if (l_lit3 != 0u) {
+        InterlockedAdd(g_lit[0], l_lit0);
+        InterlockedAdd(g_lit[1], l_lit1);
+        InterlockedAdd(g_lit[2], l_lit2);
+        InterlockedAdd(g_lit[3], l_lit3);
     }
     GroupMemoryBarrierWithGroupSync();
     if (tid != 0) return;
@@ -1368,18 +1455,18 @@ void CSSkyMeasure(uint tid : SV_GroupIndex) {
     // 1-2-1 smoothing across bins (sampling noise of the grid)
     float4 u[16];
     [unroll] for (int k = 0; k < 16; ++k) u[k] = (t[max(k - 1, 0)] + 2.0 * t[k] + t[min(k + 1, 15)]) * 0.25;
-    const float a = sky_reset || skyout[16].z < 0.5 ? 1.0 : 0.12;
-    [unroll] for (int k = 0; k < 16; ++k) skyout[k] = float4(lerp(skyout[k].rgb, u[k].rgb, a), 1.0);
-    const float had_void = skyout[16].w;
-    skyout[16] = float4(lerp(skyout[16].xy, stat.xy, a), 1.0, had_void);
+    const bool rst = sky_reset || !(skyout[16].z >= 0.5);
+    [unroll] for (int k = 0; k < 16; ++k) skyout[k] = float4(rst ? u[k].rgb : lerp(skyout[k].rgb, u[k].rgb, 0.12), 1.0);
+    const bool had_void = !rst && skyout[16].w >= 0.5 && isfinite(skyout[17].w);
     // lit band of the backdrop: the luminance-squared weighted mean of the far art (its glowing horizon, sunlit cloud tops,
     // bright dunes): the colour that scattered light takes, brighter than the art average
     const float3 band = g_lit[3] > 0 ? float3(g_lit[0], g_lit[1], g_lit[2]) / (float)g_lit[3] : u[8].rgb;
     // void surface height (world y): the mean height of the far art below the horizon; .w of entry 16 says it is known
     const bool has_void = g_stat[3] >= 32;
-    const float void_y = has_void ? (float)asint(g_stat[4]) / (4.0 * g_stat[3]) : skyout[17].w;
-    skyout[17] = float4(lerp(skyout[17].rgb, band, a), had_void > 0.5 || !has_void ? lerp(skyout[17].w, void_y, a) : void_y);
-    skyout[16].w = (has_void || had_void > 0.5) ? 1.0 : 0.0;
+    const float void_y = has_void ? (float)asint(g_stat[4]) / (4.0 * g_stat[3]) : (had_void ? skyout[17].w : 0.0);
+    const float out_void_y = (had_void && has_void) ? lerp(skyout[17].w, void_y, 0.12) : void_y;
+    skyout[16] = float4(rst ? stat.xy : lerp(skyout[16].xy, stat.xy, 0.12), 1.0, (has_void || had_void) ? 1.0 : 0.0);
+    skyout[17] = float4(rst ? band : lerp(skyout[17].rgb, band, 0.12), out_void_y);
 }
 
 // ---- coarse 64x64 empty-pixel tile distance (skyout[19..]): lets PSSkyAerialSurface skip all edge-void depth taps
@@ -1434,57 +1521,72 @@ void CSSkyVoidDist(uint3 id : SV_DispatchThreadID) {
         skyout[idx].z = best2 < 1e17 ? sqrt(best2) * 64.0 : 1e9;
     }
 }
-// ---- open-void bits (sky_open_void): one thread per float4 of the mask = 128 pixels of one row.
-// Surface bits: the pixel is inside the window and holds a surface (the two conditions sky_open_void asked of every neighbour).
-[numthreads(8, 8, 1)]
-void CSSkyVoidBits(uint3 id : SV_DispatchThreadID) {
-    const uint me = sky_mask_stride();
-    if (id.x >= me || id.y >= uint(rtsize.y)) return;
-    const int2 lo = int2(window.xy), hi = int2(window.zw) - 1;
-    const int y = (int)id.y;
-    uint bits[4] = {0u, 0u, 0u, 0u};
-    if (y >= lo.y && y <= hi.y) {
-        [loop] for (uint c = 0u; c < 4u; ++c) {
-            uint b = 0u;
-            [loop] for (uint i = 0u; i < 32u; ++i) {
-                const int x = (int)(id.x * 128u + c * 32u + i);
-                if (x >= lo.x && x <= hi.x && scene_depth(int2(x, y)) > 0.0) b |= 1u << i;
-            }
-            bits[c] = b;
+// Pack a 128 x 8 tile. Each lane classifies eight adjacent pixels. Keep all
+// lanes at the barrier even on a partial bottom row or a split-screen pane.
+groupshared uint g_surface[128];
+[numthreads(16, 8, 1)]
+void CSSkyVoidBits(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint index : SV_GroupIndex) {
+    const int y = (int)(gid.y * 8u + tid.y);
+    const int x0 = (int)(gid.x * 128u + tid.x * 8u);
+    uint b = 0u;
+    if (y >= int(window.y) && y < int(window.w)) {
+        [unroll] for (int i = 0; i < 8; ++i) {
+            const int x = x0 + i;
+            if (x >= int(window.x) && x < int(window.z) && scene_depth(int2(x, y)) > 0.0) b |= 1u << i;
         }
     }
-    skyout[sky_mask_base() + id.y * me + id.x] = asfloat(uint4(bits[0], bits[1], bits[2], bits[3]));
-}
-// the surface bits of the 32 pixels from x = wx * 32 on in row y (nothing outside the target), and the same seen n pixels to the
-// right (n > 0) or left (n < 0): bit i = the surface bit of pixel (wx * 32 + i + n, y)
-uint sky_surface_word(int wx, int y) {
-    const uint me = sky_mask_stride();
-    if (wx < 0 || wx >= (int)(me * 4u) || y < 0 || y >= (int)rtsize.y) return 0u;
-    const uint4 w = asuint(skyout[sky_mask_base() + (uint)y * me + ((uint)wx >> 2)]);
-    const uint c = (uint)wx & 3u;
-    return c == 0u ? w.x : (c == 1u ? w.y : (c == 2u ? w.z : w.w));
-}
-uint sky_surface_shift(int wx, int y, int n) {
-    const uint c = sky_surface_word(wx, y);
-    if (n > 0) return (c >> (uint)n) | (sky_surface_word(wx + 1, y) << (uint)(32 - n));
-    return (c << (uint)(-n)) | (sky_surface_word(wx - 1, y) >> (uint)(32 + n));
+    g_surface[index] = b << ((tid.x & 3u) * 8u);
+    GroupMemoryBarrierWithGroupSync();
+    if (tid.x == 0 && y < int(rtsize.y)) {
+        uint4 bits = 0u;
+        [unroll] for (uint j = 0; j < 4; ++j) {
+            const uint base = index + j * 4u;
+            bits[j] = g_surface[base] | g_surface[base+1] | g_surface[base+2] | g_surface[base+3];
+        }
+        skyout[sky_mask_base() + (uint)y * sky_mask_stride() + gid.x] = asfloat(bits);
+    }
 }
 // Open bits: empty, and not closed in by surface on both sides along one of the four screen axes (4, 0), (0, 4), (3, 3), (3, -3).
-// Rows outside the window are never asked and are not written.
+// Cache the 16 x 10 tile of uint4 surface bitmasks (8 rows + 4 halo each side, 8 elements + 1 halo each side) in groupshared
+// so every thread reads from shared memory instead of issuing 60 global buffer loads.
+groupshared uint4 g_void_tile[16][10];
+uint sky_tile_word(uint ry, uint tx, uint c) {
+    const uint4 w = g_void_tile[ry][tx];
+    return c == 0u ? w.x : (c == 1u ? w.y : (c == 2u ? w.z : w.w));
+}
+uint sky_tile_shift(uint ry, uint tx, uint c, int n) {
+    const uint cur = sky_tile_word(ry, tx, c);
+    if (n > 0) {
+        const uint nxt = c < 3u ? sky_tile_word(ry, tx, c + 1u) : g_void_tile[ry][tx + 1u].x;
+        return (cur >> (uint)n) | (nxt << (uint)(32 - n));
+    }
+    const uint prv = c > 0u ? sky_tile_word(ry, tx, c - 1u) : g_void_tile[ry][tx - 1u].w;
+    return (cur << (uint)(-n)) | (prv >> (uint)(32 + n));
+}
 [numthreads(8, 8, 1)]
-void CSSkyVoidOpen(uint3 id : SV_DispatchThreadID) {
+void CSSkyVoidOpen(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gidx : SV_GroupIndex) {
     const uint me = sky_mask_stride();
+    const uint base = sky_mask_base();
+    const int gx0 = (int)(gid.x * 8u) - 1;
+    const int gy0 = (int)(gid.y * 8u) - 4;
+    const int h_lim = (int)rtsize.y;
+    for (uint k = gidx; k < 160u; k += 64u) {
+        const uint ry = k / 10u, rx = k % 10u;
+        const int x = gx0 + (int)rx, y = gy0 + (int)ry;
+        g_void_tile[ry][rx] = (x >= 0 && x < (int)me && y >= 0 && y < h_lim) ? asuint(skyout[base + (uint)y * me + (uint)x]) : uint4(0u, 0u, 0u, 0u);
+    }
+    GroupMemoryBarrierWithGroupSync();
     const int y = (int)id.y;
     if (id.x >= me || y < int(window.y) || y > int(window.w) - 1) return;
+    const uint ry = gtid.y + 4u, tx = gtid.x + 1u;
     uint open[4] = {0u, 0u, 0u, 0u};
-    [loop] for (uint c = 0u; c < 4u; ++c) {
-        const int wx = (int)(id.x * 4u + c);
-        const uint closed = (sky_surface_shift(wx, y, 4) & sky_surface_shift(wx, y, -4))
-                          | (sky_surface_word(wx, y + 4) & sky_surface_word(wx, y - 4))
-                          | (sky_surface_shift(wx, y + 3, 3) & sky_surface_shift(wx, y - 3, -3))
-                          | (sky_surface_shift(wx, y - 3, 3) & sky_surface_shift(wx, y + 3, -3));
-        open[c] = ~(sky_surface_word(wx, y) | closed);
+    [unroll] for (uint c = 0u; c < 4u; ++c) {
+        const uint closed = (sky_tile_shift(ry, tx, c, 4) & sky_tile_shift(ry, tx, c, -4))
+                          | (sky_tile_word(ry + 4u, tx, c) & sky_tile_word(ry - 4u, tx, c))
+                          | (sky_tile_shift(ry + 3u, tx, c, 3) & sky_tile_shift(ry - 3u, tx, c, -3))
+                          | (sky_tile_shift(ry - 3u, tx, c, 3) & sky_tile_shift(ry + 3u, tx, c, -3));
+        open[c] = ~(sky_tile_word(ry, tx, c) | closed);
     }
-    skyout[sky_mask_base() + (uint(rtsize.y) + id.y) * me + id.x] = asfloat(uint4(open[0], open[1], open[2], open[3]));
+    skyout[base + (uint(rtsize.y) + id.y) * me + id.x] = asfloat(uint4(open[0], open[1], open[2], open[3]));
 }
 )HLSL";

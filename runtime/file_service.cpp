@@ -118,7 +118,10 @@ extern "C" int32_t gdl_file_size(const char* directory, const char* name) {
 
 extern "C" int32_t gdl_file_exists(const char* directory, const char* name) {
     std::lock_guard<std::mutex> lock(service_mutex);
-    if (!disk || !owner || !owner->attached()) return failed("native file service is not attached");
+    if (!disk || !owner || !owner->attached()) {
+        failed("native file service is not attached");
+        return 0;
+    }
     try {
         const auto& entry = disk->find(joined_path(directory, name));
         last_error.clear();
@@ -252,6 +255,8 @@ extern "C" int32_t gdl_file_write(const char* directory, const char* name,
 }
 
 extern "C" const char* gdl_file_service_last_error(void) {
+    thread_local std::string tls_error;
     std::lock_guard<std::mutex> lock(service_mutex);
-    return last_error.c_str();
+    tls_error = last_error;
+    return tls_error.c_str();
 }

@@ -137,7 +137,8 @@ public:
             float nearest=1e6f;
             for(unsigned j=0;j<4;++j) {
                 const auto leader=console::record(j);
-                if((ai_&(1u<<j)) || r.u32(leader+0xc8)!=1 || !(r.f32(leader+0x758)>0))continue;
+                const auto lstate=r.u32(leader+0xc8);
+                if((ai_&(1u<<j)) || (lstate!=1 && lstate!=6) || !(r.f32(leader+0x758)>0))continue;
                 const float dx=r.f32(leader+0x34)-r.f32(p+0x34);
                 const float dz=r.f32(leader+0x3c)-r.f32(p+0x3c);
                 nearest=std::min(nearest,std::sqrt(dx*dx+dz*dz));
@@ -167,6 +168,7 @@ public:
         publish();
     }
     struct Call { uint32_t target=0,a0=0,a1=0; };
+    bool busy() const { return change_.phase!=Phase::Idle; }
     // Like console Save Now, enter only at the argument-free PlayerUpdate
     // boundary. Each guest call returns here. Never hold a lock across it.
     Call update(console::Ram ram,uint64_t& ra) {

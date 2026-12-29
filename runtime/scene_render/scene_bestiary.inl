@@ -56,9 +56,13 @@ void bestiary_begin(const GuestRam& ram,const SceneFrame& f) {
         if(next==bestiary_bodies[i])continue;
         bestiary_arrival[i]=f.state.game_time;
         beast_clock[i]={};
-        // mesh_cache is keyed by address. Remove all entries before dropping
-        // our reference, including when a model is changed in the same realm.
-        if(auto& old=bestiary_bodies[i]) for(const auto& m:old->meshes) mesh_cache.erase(&m);
+        // mesh_cache is keyed by address. Remove entries only when no other seat
+        // still references the shared immutable model.
+        if(auto& old=bestiary_bodies[i]) {
+            bool shared=false;
+            for(unsigned k=0;k<4;++k)if(k!=i && bestiary_bodies[k]==old){shared=true;break;}
+            if(!shared) for(const auto& m:old->meshes) mesh_cache.erase(&m);
+        }
         bestiary_bodies[i]=std::move(next);
     }
     // On the maps and tallies between two levels nobody stands there to draw,
@@ -94,6 +98,10 @@ bool bestiary_submit(const SceneFrame& f,const gdl::bestiary::Model& model,const
                      const Mat34& nowPose,const Mat34& wasPose,DrawCB src,DrawState ds,bool fog_on,
                      const gdl::bestiary::Pose* previous=nullptr) {
     const auto& def=gdl::bestiary::roster[model.id];
+    // The ranks of a family share a bank. Each realm's golem has its own, and
+    // they count their textures from the same number.
+    unsigned bank=0;
+    while(std::string_view(gdl::bestiary::roster[bank].dir())!=def.dir())++bank;
     ds.zwrite=ds.depth_test=true;
     ds.blend_src=4; ds.blend_dst=0; ds.atest_ref=96;
     src.uvx[0]=src.uvx[1]=1;
@@ -144,11 +152,11 @@ bool bestiary_submit(const SceneFrame& f,const gdl::bestiary::Model& model,const
             auto cb=src;
             Tex* tex=nullptr;
             if(batch.tex!=kNoTexture) {
-                const auto key=(uint32_t(def.family)<<16)|(batch.tex&65535);
+                const auto key=(bank<<16)|(batch.tex&65535);
                 auto& loaded=bestiary_textures[key];
                 if(!loaded.valid) {
                     const auto& im=model.textures.at(batch.tex);
-                    loaded=upload(im.rgba.data(),im.width,im.height,0,true,false,std::string("/monsters/")+def.type().dir);
+                    loaded=upload(im.rgba.data(),im.width,im.height,0,true,false,std::string("/monsters/")+def.dir());
                     if(!loaded.valid)return false;
                 }
                 tex=&loaded;

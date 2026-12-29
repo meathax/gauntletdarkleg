@@ -38,6 +38,7 @@ struct GauntdlInputs {
     bool free_play=false,continue_countdown=true,console_saves=false,ingame_notifications=true;
     float health_gold=0.0f;
     uint8_t boss_pace=0;                   // host-only (runtime/boss_pace.h): 0 arcade, 1 balanced, 2 fast
+    uint32_t arcade_mask=0,arcade_bits=0;  // host-only Game Options from the same local input snapshot
     uint16_t dips=0x7fff, system=0xffff;
     // Per-player active-high bits: up/down/left/right, fight, magic, turbo.
     std::array<uint8_t,4> pressed{};

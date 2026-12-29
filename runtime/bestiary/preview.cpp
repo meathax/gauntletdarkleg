@@ -27,11 +27,14 @@ void Preview::render(const Model& model, Motion motion, float seconds, float yaw
     colour_.assign(size_t(w)*h,0);
     depth_.assign(colour_.size(),1e9f);
     const float height=model.bottom-model.top;
+    if (!(height>0.f) || !(model.radius>0.f) || !std::isfinite(height) || !std::isfinite(model.radius)) return;
+    const auto& clip=model.clip(motion);
+    if (clip.frames.empty()) return;
     const float scale=std::min(.76f*h/height,.94f*w/(2*model.radius))*std::clamp(zoom,.5f,3.f);
     // The rigs share the player's forward axis. Face the camera at zero yaw.
     const float c=-std::cos(yaw),s=std::sin(yaw);
     const scene::Mat34 turn{c,0,-s, 0,1,0, s,0,c, 0,0,0};
-    for (const auto& part : model.clip(motion).at(seconds).parts) {
+    for (const auto& part : clip.at(seconds).parts) {
         const auto& mesh=model.meshes[part.mesh];
         auto mat=scene::mat_concat(turn,part.transform);
         vertices_.resize(mesh.vertex_count());

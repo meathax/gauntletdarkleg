@@ -229,6 +229,7 @@
     QualityEnvironment quality_environment(){
         QualityEnvironment env;
         env.refresh_hz=perf_valid?perf.refresh_hz:0;env.gpu_name=perf_valid?perf.gpu_name:std::string();
+        env.output_width=perf_valid?perf.output_width:0;env.output_height=perf_valid?perf.output_height:0;
         env.ray_tracing=pc_menu_ray_tracing_status().available;
         env.native_aa=best_native_aa();
         for(const char *mode:{"dlss_quality","fsr_quality","xess_quality"})if(technique(mode).available){env.upscaler=mode;break;}

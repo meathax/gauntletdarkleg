@@ -37,7 +37,7 @@ public:
 
     // channels: interleaved channel count; rate: device rate. Resets all state (call when the device format changes).
     void configure(unsigned channels, double rate, float ceiling = kCeiling, double look_ms = 1.5, double release_ms = 80.0) {
-        c_ = std::clamp(channels, 1u, 16u);
+        c_ = std::max(channels, 1u);
         ceiling_ = ceiling;
         box_ = std::clamp(unsigned(std::lround(look_ms * 0.001 * rate)), 8u, 2048u);
         delay_ = box_ + kDetectLag - 1;   // see process(): output frame j = newest need index - (box-1), need lags input by kDetectLag

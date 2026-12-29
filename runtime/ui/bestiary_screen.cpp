@@ -249,12 +249,13 @@ void BestiaryScreen::draw(float ui_scale) {
     label(600,56,46,"The Bestiary",gold,450,true);
     label(1032,57,24,"Companion "+std::to_string(seat_+1),seat_colours[seat_],260);
     theme::companion_art(l,pt(48,22),pt(118,92),true);
-    label(210,46,20,"12 families",gold,160);
+    label(210,46,20,std::to_string(int(FamilyCount))+" families",gold,160);
     label(210,69,18,std::to_string(count)+" forms",ivory,160);
     theme::rule(l,pt(32,0).x,pt(1168,0).x,pt(0,96).y,gold);
     theme::companion_panel(l,pt(40,120),pt(297,637),u);
+    constexpr float rise=467.f/(FamilyCount-1);
     for(int i=0;i<FamilyCount;++i)
-        if(button(168,149+41*i,224,38,species[i].name,roster[index_].family==i)) {
+        if(button(168,145+rise*i,224,rise-2,species[i].name,roster[index_].family==i)) {
             for(int j=0;j<count;++j)if(roster[j].family==i){select(remembered_[i]?remembered_[i]-1:j);sound_(UiSound::Move);break;}
         }
     auto command=[&](SDL_Scancode key){
@@ -299,7 +300,7 @@ void BestiaryScreen::draw(float ui_scale) {
     label(1008,220,17,"ATTACK",gold,262);
     label(1008,244,24,weapon(f).name,ivory,266);
     label(1008,278,18,"FIGHTING STYLE",gold,262);
-    label(1008,304,24,f.specialist()?(f.shot==Arrow?"Ranged":"Area blast"):f.casts()?"Claws and fire":"Close combat",ivory,266);
+    label(1008,304,24,f.specialist()?(f.shot==Arrow?"Ranged":"Area blast"):f.casts()?(f.family==Priest?"Hands and fire":f.family==Demon?"Jaws and fire":"Claws and fire"):"Close combat",ivory,266);
     label(1008,338,18,"HERO TURBO",gold,262);
     label(1008,364,24,f.turbo_name(),ivory,266);
     label(1008,400,18,"TURBO BONUS",gold,262);

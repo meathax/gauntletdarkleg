@@ -41,7 +41,6 @@ constexpr uint32_t kNameNumber=0x80020DD8u, kCodeNumber=0x80020F3Cu, kJoinNumber
 constexpr uint32_t kSelectCountdown=0x800838F0u;                               // CsCountdownUpdate
 constexpr uint32_t kSelectPrint=0x80083C44u, kMapPrintA=0x80085768u, kMapPrintB=0x80085A80u, kJalTextPrintf=0x0C013071u; // jal TextPrintf, format at sp+0x10
 constexpr uint32_t kMapUpdate=0x800853A4u;                                     // MapScreenUpdate
-constexpr uint32_t kEmptyString=0x80130366u;                                   // the NUL of "%d" (0x80130364)
 constexpr uint32_t kBlocks=0x8019E218u;                                        // G_PP_BLOCKS: uint8[4][0x200]
 constexpr uint32_t kSelectMinutes=0x8021D050u, kSelectSeconds=0x8021D054u;
 constexpr uint32_t kMapState=0x8021D05Cu, kMapTime=0x8021D074u, kGameTime=0x8021CF58u;
@@ -61,7 +60,9 @@ void set_seat(int slot,const Seat &seat);
 void clear_seat(int slot);
 void clear_seats();
 Seat seat(int slot);
-bool seated(int slot);
+// Bit p: slot p has a seat (inline: the platform layer asks without linking this module's hooks).
+inline std::atomic<uint32_t> seat_flags{0};
+inline bool seated(int slot){return slot>=0&&slot<=3&&((seat_flags.load(std::memory_order_acquire)>>slot)&1u);}
 // The name a slot shows, "" when it has no seat.
 std::string seat_name(int slot);
 // Online: the party's seat table (save_profile.h encode_seat_table) replaces every seat.

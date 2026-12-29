@@ -132,6 +132,10 @@ void ensure_textures() {
     if (!ImGui::GetCurrentContext()) return;
     if (!s.faces) s.faces = make_texture(kFace * 8, kFace * 8);
     if (!s.thumbs) s.thumbs = make_texture(kSheet, kSheet);
+    if (s.faces && s.faces->Pixels && s.faces->Status == ImTextureStatus_Destroyed)
+        s.faces->SetStatus(ImTextureStatus_WantCreate);
+    if (s.thumbs && s.thumbs->Pixels && s.thumbs->Status == ImTextureStatus_Destroyed)
+        s.thumbs->SetStatus(ImTextureStatus_WantCreate);
     // The HD HUD switch or pack changed: rebuild the faces once the previous job is done.
     if (s.faces_ready && s.faces_revision != gdl::textures::revision.load()) {
         s.faces_loading = s.faces_ready = false;
@@ -472,7 +476,7 @@ bool select_wanted() {
 }
 
 // Gothic shoulder-button plates flank the arcade's own player number.
-static void slot_prompt(ImDrawList *l, int p, int style, float pic_x, float pic_y, float u) {
+static void slot_prompt(ImDrawList *l, int p, int style, float pic_x, float pic_y, float sx, float u) {
     static ImTextureData *plate = [] {
         R::Image image;
         image.w = art::kSlotPlateWidth;
@@ -486,11 +490,13 @@ static void slot_prompt(ImDrawList *l, int p, int style, float pic_x, float pic_
         upload(texture, 0, 0, image);
         return texture;
     }();
+    if (plate && plate->Pixels && plate->Status == ImTextureStatus_Destroyed)
+        plate->SetStatus(ImTextureStatus_WantCreate);
 
     constexpr float column_x[] = {0, 112, 288, 400};
     constexpr const char *labels[][2] = {{"LB", "RB"}, {"L1", "R1"}, {"L", "R"}};
     const auto &buttons = labels[style == 1 ? 1 : style == 2 ? 2 : 0];
-    const float mid = pic_x + (column_x[p] + 56.0f) * u, cy = pic_y + 38.5f * u;
+    const float mid = pic_x + (column_x[p] + 56.0f) * sx, cy = pic_y + 38.5f * u;
     const ImVec2 half(13.0f * u, 6.9f * u);
     const ImU32 accent = rgb(R::player_colour(p));
     const float px = std::round(10.7f * u);
@@ -498,7 +504,7 @@ static void slot_prompt(ImDrawList *l, int p, int style, float pic_x, float pic_
 
     for (int i = 0; i < 2; ++i) {
         const float side = i == 0 ? -1.0f : 1.0f;
-        const ImVec2 center(mid + side * 30.5f * u, cy);
+        const ImVec2 center(mid + side * 30.5f * sx, cy);
         l->AddImage(plate->GetTexRef(), center - half, center + half);
         const ImVec2 size = measure(font, px, buttons[i]);
         const ImFontGlyph *cap = font->GetFontBaked(px)->FindGlyph(buttons[i][0]);
@@ -507,7 +513,7 @@ static void slot_prompt(ImDrawList *l, int p, int style, float pic_x, float pic_
         l->AddText(font, px, at + ImVec2(std::max(1.0f, std::round(0.33f * u)), 0), kIvory, buttons[i]);
 
         // Each arrow is cut like a gemstone, with a pewter setting and a lit upper facet.
-        const float x = mid + side * 12.3f * u;
+        const float x = mid + side * 12.3f * sx;
         const ImVec2 tip(x + side * 3.3f * u, cy), top(x - side * 2.8f * u, cy - 3.4f * u);
         const ImVec2 heel(x - side * 1.5f * u, cy), bottom(top.x, cy + 3.4f * u);
         l->AddTriangleFilled(tip, top, heel, mix(accent, kIvory, 0.36f));
@@ -517,6 +523,24 @@ static void slot_prompt(ImDrawList *l, int p, int style, float pic_x, float pic_
     }
 }
 
+
+unsigned select_plaque_mask(float ui_scale, bool side_bands, unsigned ai_mask) {
+    const auto &sn = snap();
+    if (!sn.select.active) return 0;
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    if (display.x <= 0 || display.y <= 0) return 0;
+    const float pic_w = side_bands ? std::min(display.x, display.y * 4.0f / 3.0f) : display.x;
+    const float band = side_bands ? std::floor((display.x - pic_w) * 0.5f) : 0.0f;
+    const float s = std::clamp(display.y / 1080.0f, 0.5f, 4.0f) * std::clamp(ui_scale, 0.75f, 1.5f);
+    if (band >= 150.0f * s && !ai_mask) return 0;
+    unsigned mask = 0;
+    for (int p = 0; p < 4; ++p) {
+        const R::SelectPlayer &pl = sn.select.players[size_t(p)];
+        const bool ai = (ai_mask & (1u << p)) && unsigned(pl.character) < 16;
+        if (pl.shown && (ai || band < 150.0f * s)) mask |= 1u << p;
+    }
+    return mask;
+}
 
 void draw_select(float ui_scale, bool side_bands, const std::array<int, 4> &slot_prompts, unsigned ai_mask) {
     const auto &sn = snap();
@@ -531,14 +555,15 @@ void draw_select(float ui_scale, bool side_bands, const std::array<int, 4> &slot
     const float pic_h = side_bands ? std::min(display.y, display.x * 3.0f / 4.0f) : display.y;
     const float pic_x = std::floor((display.x - pic_w) * 0.5f), pic_y = std::floor((display.y - pic_h) * 0.5f);
     const float band = side_bands ? pic_x : 0.0f;
-    const float u = pic_h / 384.0f; // one arcade pixel
+    const float sx = pic_w / 512.0f; // one horizontal arcade pixel
+    const float u = pic_h / 384.0f;  // one vertical arcade pixel
     const float s = std::clamp(display.y / 1080.0f, 0.5f, 4.0f) * std::clamp(ui_scale, 0.75f, 1.5f);
     // Free bands beside the picture (16:9 with aspect "original" / widescreen): nothing is drawn. The side-band hero
     // cards were removed (2026-12-02): the arcade's own bottom HUD shows the same class, statistics and level.
     ui::apply_style(s);
     for (int p = 0; p < 4; ++p) {
         const R::SelectPlayer &pl = sn.select.players[size_t(p)];
-        if (!(ai_mask & (1u << p)) && slot_prompts[size_t(p)] >= 0 && pl.shown && !pl.chosen) slot_prompt(l, p, slot_prompts[size_t(p)], pic_x, pic_y, u);
+        if (!(ai_mask & (1u << p)) && slot_prompts[size_t(p)] >= 0 && pl.shown && !pl.chosen) slot_prompt(l, p, slot_prompts[size_t(p)], pic_x, pic_y, sx, u);
     }
     if (band >= 150.0f * s && !ai_mask) return;
     for (int p = 0; p < 4; ++p) {
@@ -559,25 +584,32 @@ void draw_select(float ui_scale, bool side_bands, const std::array<int, 4> &slot
         // ---- 4:3: a compact strip in the player's column, over the lower part of the character art
         // (between the class motto, which ends near y 245, and the stat tabs from y 312 of 384).
         static const float column_x[4] = {0, 112, 288, 400};
-        const float cx0 = pic_x + (column_x[p] + 5) * u, cx1 = pic_x + (column_x[p] + 107) * u;
+        const float cx0 = pic_x + (column_x[p] + 5) * sx, cx1 = pic_x + (column_x[p] + 107) * sx;
         const float w = cx1 - cx0, pad = std::max(3.0f, std::round(3.0f * u));
         ImFont *tf = theme::title_font(), *rf = regular(), *sf = semibold();
         float name_px = std::round(std::min(10.5f * u, (w - 2 * pad) / 4.6f));
         const float small_px = std::max(7.0f, std::round(6.4f * u));
         name_px = std::max(form ? 6.0f : 9.0f, std::floor(name_px * std::min(1.0f, (w - 2 * pad) / std::max(1.0f, measure(tf, name_px, hero_name).x))));   // form names run to 18 letters
         const auto desc = wrap(rf, small_px, hero_desc, w - 2 * pad, u < 0.8f ? 1 : 2);
-        const float ready_h = (pl.chosen || ai) ? small_px * 1.3f : 0.0f;
-        const float y0 = pic_y + 254 * u, y1 = std::round(y0 + pad * 2 + name_px * 1.05f + float(desc.size()) * small_px * 1.15f + ready_h);
+        // Keep a common baseline below the models' feet. A shorter description
+        // or locking in a choice must not move the frame or the ready label.
+        const float ready_h = small_px * 1.3f;
+        const float y0 = std::round(pic_y + 261 * u);
+        const float y1 = std::max(std::round(pic_y + 303 * u),
+                                  std::ceil(y0 + pad * 2 + name_px * 1.05f + (u < 0.8f ? 1 : 2) * small_px * 1.15f + ready_h));
         const ImVec2 a(cx0, y0), b(cx1, y1);
         select_plaque(l, a, b, u * 0.55f, accent, pl.chosen);
         const std::string name = hero_name;
         text(l, tf, name_px, ImVec2(std::round((a.x + b.x - measure(tf, name_px, name).x) * 0.5f), a.y + pad), kGold, name, fade);
-        float yy = a.y + pad + name_px * 1.05f;
+        const float desc_top = a.y + pad + name_px * 1.05f;
+        const float desc_bottom = b.y - pad - ((pl.chosen || ai) ? ready_h : 0.0f);
+        float yy = desc_top + std::max(0.f, (desc_bottom - desc_top - float(desc.size()) * small_px * 1.15f) * .5f);
         for (const auto &line : desc) {
             text(l, rf, small_px, ImVec2(std::round((a.x + b.x - measure(rf, small_px, line).x) * 0.5f), yy), kIvory, line, fade);
             yy += small_px * 1.15f;
         }
         if (pl.chosen || ai) {
+            yy = desc_bottom;
             const std::string ready = pl.chosen ? "Ready" : "Choosing";
             const float role_px = small_px * std::min(1.0f, (w - 2 * pad) / std::max(1.f, measure(sf, small_px, ready).x));
             text(l, sf, role_px, ImVec2(std::round((a.x + b.x - measure(sf, role_px, ready).x) * 0.5f), yy), kGold, ready);

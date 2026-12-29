@@ -467,6 +467,31 @@ struct FxRuntime {
     std::unordered_map<uint64_t, std::pair<float, uint32_t>> torch_age;   // replace key -> (effect time first emitting, frame last seen): the flat flame is dropped only once the GPU flame has grown
     uint32_t ran[kFrameContexts] = {};                            // per frame context: bit 0 particles or explosions, bit 1 decals, bit 2 the pool drawn
     float lights[32][4] = {};
+
+    // A level flush can reuse both the capture epoch and the simulation time.
+    // Defer the GPU clear to simulate(), where the command list is open.
+    void invalidate_history() {
+        last_time = -1.0e9f;
+        // Emission seeds and the offline clock are local to the level.
+        frame = pictures = soot_frame = soot_count = last_weather = 0;
+    }
+
+    void begin_time(float time, uint64_t level_epoch) {
+        const float delta = time - last_time;
+        reset_pool = last_time <= -1.0e8f || level_epoch != epoch || delta < -1.0f || delta > 2.0f;
+        dt = reset_pool ? 0.0f : std::clamp(delta, 0.0f, 0.05f);
+        epoch = level_epoch;
+        now = last_time = time;
+        if (reset_pool) {
+            head = 0;
+            live_until = time;
+            decals.clear();
+            converted_marks.clear();
+            feet.clear();
+            book.clear();
+            torch_age.clear();
+        }
+    }
 };
 
 } // namespace gdl::scene_render

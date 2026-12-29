@@ -14,12 +14,13 @@ static hero::Vec hero_magic_colour(unsigned cls,unsigned dye){
 }
 
 void hero_sparks(const ViewState& v,float wide_dx){
+    hero_view_trails(v,wide_dx);                    // behind the blade of the first person (scene_viewmodel.inl)
     using hero::Vec;
-    enum Profile { Mist, Star, Seal, Fleck };
+    enum Profile { Mist, Star, Seal, Fleck, Orb, Moon, Filament };
     // At most two foci per player. Accumulate only the visible cards and
     // submit all four players together, after opaque surfaces and RT.
     struct Spark {float x,y,inv,r,angle,gain; Vec colour; Profile shape;};
-    std::array<Spark,128> cards;
+    std::array<Spark,160> cards;
     unsigned count=0;
     auto add=[&](Vec center,float radius,Vec colour,float gain,Profile shape,float angle=0.f){
         if(gain<.003f||count==cards.size())return;
@@ -36,12 +37,17 @@ void hero_sparks(const ViewState& v,float wide_dx){
     };
     const bool quiet=spfx.reduced_motion||!spfx.flash;
     const bool rich=(opt.particle_quality>=2||opt.gpu_fx>=2)&&adaptive_scale_>.75f;
-    for(const auto& h:heroes){
+    unsigned pane_start[4];
+    for(unsigned slot=0;slot<heroes.size();++slot){
+        pane_start[slot]=count;
+        const auto& h=heroes[slot];
         if(!h.ready||!h.drawn)continue;
         const auto& a=*h.asset;
-        const float scale=h.shown().scale*(h.arm_mask?std::hypot(h.arm_view[0],h.arm_view[3],h.arm_view[6]):1.f);
+        const auto* view=hero_view(h);
+        const float scale=view?view->unit:h.shown().scale*(h.arm_mask?std::hypot(h.arm_view[0],h.arm_view[3],h.arm_view[6]):1.f);
+        const float offset_scale=view?view->offset_unit:scale;
         auto anchor_at=[&](Vec p){
-            if(!h.arm_mask)return p;
+            if(view||!h.arm_mask)return p;
             return transform(v.cam_matrix,transform(h.arm_view,p));
         };
         if(!(scale>0))continue;
@@ -56,19 +62,32 @@ void hero_sparks(const ViewState& v,float wide_dx){
             const bool jade=h.cls==2&&h.colour==3;
             const float radius=palm?.49f:lunar?.67f:h.cls==2?.62f:h.cls==15?.35f:.48f;
             const float size=radius*scale;
+            const float reach=radius*offset_scale;
             const float beat=quiet?0.f:std::sin(3.6f*t+std::sin(5.1f*t));
             // Offset only the front sheen. The wider halo is depth-tested
             // at the gemstone, so it can't shine through the player's torso.
             Vec eye=hero::unit(Vec{v.cam_matrix[9],v.cam_matrix[10],v.cam_matrix[11]}-anchor);
             const bool book=palm&&lunar;
-            add(anchor,size*1.30f,colour,(palm?.49f:.31f)+.047f*beat,Mist);
-            auto front=anchor+eye*(size*(book?0.f:palm?.215f:.32f));
-            add(front,size*.54f,colour,book?1.f:.19f,Mist);
+            const bool conjured=view&&(book||(palm&&h.cls==2)||h.cls==6);
+            if(conjured){
+                // The motif stays attached to the physical focus, at its
+                // actual depth. Keep reduced-motion casts steady and compact.
+                float span=size*(book?.87f:palm?.81f:1.27f);
+                add(anchor,span*1.18f,colour,(palm?.23f:.38f)+.04f*beat,Mist);
+                if(palm)add(anchor,span,colour,book?.81f:.64f,book?Moon:Orb,book?0.f:t*.62f);
+                if(opt.particles&&!quiet){
+                    add(anchor,span,colour,.70f,Filament,t*(palm?.55f:-.68f));
+                    if(!palm)add(anchor,span*.89f,colour,.57f,Filament,t*.71f+1.57f);
+                }
+            }
+            if(!conjured)add(anchor,size*1.30f,colour,(palm?.49f:.31f)+.047f*beat,Mist);
+            auto front=anchor+eye*(reach*(book?0.f:palm?.215f:.32f));
+            if(!conjured||!palm)add(front,size*.54f,colour,book?1.f:.19f,Mist);
             if(!opt.particles||quiet)return;
-            if(lunar||h.cls==6||(palm&&h.colour==0))
+            if(!conjured&&(lunar||h.cls==6||(palm&&h.colour==0)))
                 add(anchor,size*.93f,colour,book?1.24f:.64f,Seal,t*(book?-.61f:.48f));
             float pulse=.5f+.5f*std::cos(t*4.2f);
-            add(front,size*(.36f+.16f*pulse),colour,.18f+.49f*pulse*pulse,Star,t*.36f);
+            if(!conjured||!palm)add(front,size*(.36f+.16f*pulse),colour,.18f+.49f*pulse*pulse,Star,t*.36f);
             // Opposed paths for the snakes, a rising ember spiral on the
             // bone wand, a lunar orbit and a drifting shower on the palm.
             unsigned n=rich?(palm?12:9):(palm?7:5);
@@ -93,23 +112,26 @@ void hero_sparks(const ViewState& v,float wide_dx){
                     orbit=.61f-.39f*age;
                 }
                 Vec offset{orbit*std::cos(theta),rise,orbit*std::sin(theta)};
-                Vec p=anchor+offset*size;
-                if(!palm)p-=h.drift*(age*age*.52f*scale);
+                Vec p=anchor+offset*reach;
+                if(!palm)p-=h.drift*(age*age*.52f*offset_scale);
                 float twinkle=.5f+.5f*std::sin(t*8.2f+seed*3);
                 float width=(j%3==0?.24f:.125f)*(.65f+.55f*twinkle);
+                if(conjured)width*=1.26f;
                 add(p,size*width,colour,fade*fade*(.47f+twinkle),j%3==0||frost?Star:Fleck,theta*.47f);
             }
         };
         if(h.spell_node)cast(anchor_at(hero_magic(h)),true);
         if(a.fuse&&(h.present&(1ull<<a.held))){
-            const Vec p=anchor_at(hero_point(h,a.fuse)),cinder{1,.36f,.054f};
-            add(p,.185f*scale,cinder,.46f,Mist);
+            const Vec p=anchor_at(hero_fuse(h)),cinder{1,.36f,.054f};
+            const float lit=view?view->out.lit:1.f;         // in first person the hands light it and wait
+            add(p,.185f*scale,cinder,.46f*lit,Mist);
             if(opt.particles&&!quiet)
-                add(p,.092f*scale,cinder,.68f+.22f*std::sin(t*11.f),Star,t*1.7f);
+                add(p,.092f*scale,cinder,(.68f+.22f*std::sin(t*11.f))*lit,Star,t*1.7f);
         }
-        if(h.focus_time<0)continue;
+        if(h.focus_time<0||(view&&!view->out.show[viewmodel::kGroupMain]))continue;     // thrown: nothing there that could glint
         const Vec focus=anchor_at(hero_focus(h));
         if(a.glow>0){cast(focus,false);continue;}
+        if(view&&h.cls==8)continue; // plain steel axe, no red accent
         if(!opt.particles||quiet)continue;
         // Non-casters get brief material highlights, never a persistent orb.
         // Distinguish hide and heavy iron from polished and enchanted edges.
@@ -127,7 +149,7 @@ void hero_sparks(const ViewState& v,float wide_dx){
         add(focus,width*scale,tint,power,Star,t*.46f);
         if(speed>.08f)for(int j=1;j<=3;++j){
             float f=j*.28f;
-            add(focus-h.drift*(scale*f),scale*width*(1-f),tint,
+            add(focus-h.drift*(offset_scale*f),scale*width*(1-f),tint,
                 (speed-.08f)*(1-f),Fleck,phase);
         }
     }
@@ -152,7 +174,16 @@ void hero_sparks(const ViewState& v,float wide_dx){
     no_motion=true;
     bind_vb(1);
     if(submit(ds,cb,nullptr,nullptr,false,false)){
-        cmd->DrawInstanced(6*count,1,first,0);
+        if(hero_stage_wish.keep){
+            // Clip the glow with its weapon, including when the next pane is occupied.
+            for(unsigned slot=0;slot<heroes.size();++slot){
+                const unsigned end=slot+1<heroes.size()?pane_start[slot+1]:count;
+                if(end==pane_start[slot])continue;
+                hero_stage_scissor(slot);
+                cmd->DrawInstanced(6*(end-pane_start[slot]),1,first+6*pane_start[slot],0);
+            }
+            cmd->RSSetScissorRects(1,&scissor_cur);
+        }else cmd->DrawInstanced(6*count,1,first,0);
         stats.triangles+=2*count;
         if(hero_trace())std::fprintf(stderr,"HD hero accents %u cards\n",count);
     }

@@ -29,6 +29,7 @@ constexpr char kBuildAttribute[]="GDL_BUILD";
 constexpr char kNameAttribute[]="GDL_NAME";
 constexpr char kProtocolAttribute[]="GDL_PROTOCOL";
 constexpr char kStateAttribute[]="GDL_STATE"; // "lobby" or "playing"
+constexpr char kReservedAttribute[]="GDL_RESERVED"; // 0..15 bitmask of host/party local-guest seats
 constexpr char kMemberNameAttribute[]="GDL_PLAYER";
 constexpr char kMemberSlotAttribute[]="GDL_SLOT";
 // 3: in-session state samples ("GDLH" in the input channel), deterministic online stick vector, arcade screen rules online.
@@ -67,6 +68,8 @@ bool transient(EOS_EResult result) {
     case EOS_EResult::EOS_UnexpectedError:
     case EOS_EResult::EOS_ServiceFailure:
     case EOS_EResult::EOS_NotFound:
+    case EOS_EResult::EOS_NoConnection:
+    case EOS_EResult::EOS_NetworkDisconnected:
         return true;
     default:
         return false;
@@ -75,6 +78,7 @@ bool transient(EOS_EResult result) {
 
 struct Runtime {
     EOS_EResult result;
+    bool platform_left_open=false;   // ~Impl: a sign-in was still on its way
 
     Runtime() {
         EOS_InitializeOptions options{EOS_INITIALIZE_API_LATEST};
@@ -84,7 +88,7 @@ struct Runtime {
     }
 
     ~Runtime() {
-        if(success(result))EOS_Shutdown();
+        if(success(result)&&!platform_left_open)EOS_Shutdown();
     }
 };
 
@@ -165,10 +169,13 @@ struct EosMultiplayer::Impl {
     bool host_role=false,pending=false,failed=false,searching=false;
     bool leave_requested=false,leaving=false,roster_dirty=false,search_cancel_requested=false;
     bool member_update_pending=false,member_slot_dirty=false;
+    bool lobby_attr_pending=false,lobby_attr_dirty=false;
+    bool refreshing_auth=false;
     bool device_id_created=false;
     bool in_game=false;
     unsigned local_slot=0;
     std::uint16_t reserved_players=0;     // local guests' seats (EosMultiplayer::set_reserved_players)
+    std::uint64_t next_lobby_attr_ms=0;
     std::vector<std::string> overflow;    // members without a seat (the party is full)
     std::uint64_t last_tick_ms=0,next_login_retry_ms=0,login_backoff_ms=500;
     std::uint64_t next_roster_refresh_ms=0;
@@ -184,7 +191,12 @@ struct EosMultiplayer::Impl {
     ~Impl() {
         clear_search();
         remove_notifications();
-        if(platform)EOS_Platform_Release(platform);
+        if(!platform)return;
+        // EOS_Platform_Release reads a null pointer inside the SDK while a device or Connect sign-in is unanswered: a
+        // game closed within about a second of its start crashed there (2026-12-29). The handle is then left to the end
+        // of the process. Its callbacks only run from EOS_Platform_Tick, which nobody calls any more.
+        if(authenticating&&runtime)runtime->platform_left_open=true;
+        else EOS_Platform_Release(platform);
     }
 
     void remove_notifications() {
@@ -425,8 +437,12 @@ struct EosMultiplayer::Impl {
     }
 
     void retry_login(EOS_EResult result) {
+        const bool was_refresh=refreshing_auth;
         authenticating=false;
-        logged_in=false;
+        refreshing_auth=false;
+        // During proactive AuthExpiration refresh (~10 min early), keep logged_in=true on transient errors
+        // so active P2P lockstep traffic is not torn down while we retry.
+        if(!(was_refresh&&transient(result)))logged_in=false;
         report("EOS login",result,!transient(result));
         if(transient(result)) {
             next_login_retry_ms=last_tick_ms+
@@ -439,6 +455,7 @@ struct EosMultiplayer::Impl {
 
     void signed_in(EOS_ProductUserId user) {
         authenticating=false;
+        refreshing_auth=false;
         logged_in=true;
         local=user;
         failed=false;
@@ -460,6 +477,7 @@ struct EosMultiplayer::Impl {
     void login(bool refresh=false) {
         if(!connect||authenticating||(logged_in&&!refresh))return;
         authenticating=true;
+        refreshing_auth=refresh;
         failed=false;
         status=local?"Refreshing Epic Online Services sign-in...":
                     "Signing in to Epic Online Services...";
@@ -569,13 +587,28 @@ struct EosMultiplayer::Impl {
         EOS_LobbyModification_Release(change);
     }
 
+    static std::uint16_t parse_reserved_mask(const std::string& text) {
+        if(text.empty()||text.size()>2)return 0;
+        unsigned v=0;
+        for(char c:text){if(c<'0'||c>'9')return 0;v=v*10u+unsigned(c-'0');}
+        return std::uint16_t(v&0xFu);
+    }
+
+    static unsigned popcount16(std::uint16_t mask) {
+        unsigned n=0;
+        while(mask){mask=std::uint16_t(mask&(mask-1u));++n;}
+        return n;
+    }
+
     void update_lobby_attributes() {
         if(!local||current_lobby.empty()||!host_role||leaving)return;
+        if(lobby_attr_pending){lobby_attr_dirty=true;return;}
         EOS_Lobby_UpdateLobbyModificationOptions modification{
             EOS_LOBBY_UPDATELOBBYMODIFICATION_API_LATEST,local,current_lobby.c_str()};
         EOS_HLobbyModification change=nullptr;
         const auto make_result=EOS_Lobby_UpdateLobbyModification(lobby,&modification,&change);
         if(!success(make_result)) {
+            lobby_attr_dirty=true;next_lobby_attr_ms=last_tick_ms+500;
             report("Update lobby attributes",make_result,false);
             return;
         }
@@ -592,21 +625,29 @@ struct EosMultiplayer::Impl {
         if(success(update_result))update_result=add(kBuildAttribute,build_id);
         if(success(update_result))update_result=add(kProtocolAttribute,kProtocol);
         if(success(update_result))update_result=add(kStateAttribute,in_game?"playing":"lobby");
+        if(success(update_result))update_result=add(kReservedAttribute,std::to_string(reserved_players&0xFu));
         if(!success(update_result)) {
             EOS_LobbyModification_Release(change);
+            lobby_attr_dirty=true;next_lobby_attr_ms=last_tick_ms+500;
             report("Set lobby attributes",update_result,false);
             return;
         }
+        lobby_attr_pending=true;
+        lobby_attr_dirty=false;
         EOS_Lobby_UpdateLobbyOptions update{EOS_LOBBY_UPDATELOBBY_API_LATEST,change};
         EOS_Lobby_UpdateLobby(lobby,&update,this,
             [](const EOS_Lobby_UpdateLobbyCallbackInfo* data) {
                 if(!data||!data->ClientData)return;
                 auto& self=*static_cast<Impl*>(data->ClientData);
+                self.lobby_attr_pending=false;
                 if(!data->LobbyId||self.current_lobby!=data->LobbyId)return;
                 if(success(data->ResultCode)) {
                     if(!self.error_text.empty())self.error_text.clear();
                     self.status="Public lobby online";
+                    self.roster_dirty=true;
                 } else {
+                    self.lobby_attr_dirty=true;
+                    self.next_lobby_attr_ms=self.last_tick_ms+500;
                     self.report("Publish lobby attributes",data->ResultCode,false);
                 }
             });
@@ -726,7 +767,9 @@ struct EosMultiplayer::Impl {
                     room.details=details;
                     room.value.id=info->LobbyId?info->LobbyId:"";
                     room.value.name=attribute(details,kNameAttribute);
-                    room.value.members=info->AvailableSlots<info->MaxMembers?info->MaxMembers-info->AvailableSlots:0;
+                    const unsigned eos_members=info->AvailableSlots<info->MaxMembers?info->MaxMembers-info->AvailableSlots:0;
+                    const unsigned local_guests=popcount16(parse_reserved_mask(attribute(details,kReservedAttribute)));
+                    room.value.members=std::min<unsigned>(info->MaxMembers,eos_members+local_guests);
                     room.value.max_members=info->MaxMembers;
                     room.value.compatible=
                         attribute(details,kBuildAttribute)==self.build_id&&
@@ -803,11 +846,15 @@ struct EosMultiplayer::Impl {
                 return a.member.id<b.member.id;
             });
 
+        const std::uint16_t effective_reserved=local==owner
+            ? std::uint16_t(reserved_players&0xFu)
+            : std::uint16_t(reserved_players|parse_reserved_mask(attribute(details,kReservedAttribute)));
         std::array<bool,4> used{};
         for(auto& candidate:candidates) {
             if(candidate.assigned||!candidate.has_slot||
                candidate.requested_slot>=used.size()||
-               used[candidate.requested_slot])
+               used[candidate.requested_slot]||
+               (effective_reserved&(1u<<candidate.requested_slot)))
                 continue;
             candidate.member.player=candidate.requested_slot;
             candidate.assigned=true;
@@ -816,7 +863,7 @@ struct EosMultiplayer::Impl {
         for(auto& candidate:candidates) {
             if(candidate.assigned)continue;
             for(unsigned slot=0;slot<used.size();++slot)
-                if(!used[slot]&&!(reserved_players&(1u<<slot))) {   // local guests' seats are taken (set_reserved_players)
+                if(!used[slot]&&!(effective_reserved&(1u<<slot))) {   // local guests' seats are taken (set_reserved_players / GDL_RESERVED)
                     candidate.member.player=slot;
                     candidate.assigned=true;
                     used[slot]=true;
@@ -948,21 +995,31 @@ struct EosMultiplayer::Impl {
     }
 
     void finish_leave(const char* message) {
-        if(!current_lobby.empty()) {
-            EOS_P2P_CloseConnectionsOptions close{
-                EOS_P2P_CLOSECONNECTIONS_API_LATEST,local,&socket};
-            if(local)EOS_P2P_CloseConnections(p2p,&close);
+        if(local&&p2p) {
+            if(!current_lobby.empty()) {
+                EOS_P2P_CloseConnectionsOptions close{
+                    EOS_P2P_CLOSECONNECTIONS_API_LATEST,local,&socket};
+                EOS_P2P_CloseConnections(p2p,&close);
+            }
+            EOS_P2P_CloseConnectionsOptions close_ping{
+                EOS_P2P_CLOSECONNECTIONS_API_LATEST,local,&ping_socket};
+            EOS_P2P_CloseConnections(p2p,&close_ping);
         }
         current_lobby.clear();
         current_members.clear();
         roster.clear();
         packets.clear();
+        ping_probes.clear();
+        reserved_players=0;
         host_role=false;
         pending=false;
         leaving=false;
         leave_requested=false;
         member_update_pending=false;
         member_slot_dirty=false;
+        lobby_attr_pending=false;
+        lobby_attr_dirty=false;
+        next_lobby_attr_ms=0;
         roster_dirty=false;
         next_roster_refresh_ms=0;
         status=message;
@@ -981,9 +1038,14 @@ struct EosMultiplayer::Impl {
         pending=true;
         packets.clear();
         status="Leaving public lobby...";
-        EOS_P2P_CloseConnectionsOptions close{
-            EOS_P2P_CLOSECONNECTIONS_API_LATEST,local,&socket};
-        if(local)EOS_P2P_CloseConnections(p2p,&close);
+        if(local&&p2p) {
+            EOS_P2P_CloseConnectionsOptions close{
+                EOS_P2P_CLOSECONNECTIONS_API_LATEST,local,&socket};
+            EOS_P2P_CloseConnections(p2p,&close);
+            EOS_P2P_CloseConnectionsOptions close_ping{
+                EOS_P2P_CLOSECONNECTIONS_API_LATEST,local,&ping_socket};
+            EOS_P2P_CloseConnections(p2p,&close_ping);
+        }
         if(destroy_only_member) {
             EOS_Lobby_DestroyLobbyOptions destroy{
                 EOS_LOBBY_DESTROYLOBBY_API_LATEST,local,current_lobby.c_str()};
@@ -995,9 +1057,8 @@ struct EosMultiplayer::Impl {
                        data->ResultCode==EOS_EResult::EOS_NotFound)
                         self.finish_leave("Left public lobby");
                     else {
-                        self.pending=false;
-                        self.leaving=false;
-                        self.report("Destroy public lobby",data->ResultCode,true);
+                        self.report("Destroy public lobby",data->ResultCode,false);
+                        self.finish_leave("Left public lobby");
                     }
                 });
         } else {
@@ -1011,9 +1072,8 @@ struct EosMultiplayer::Impl {
                        data->ResultCode==EOS_EResult::EOS_NotFound)
                         self.finish_leave("Left public lobby");
                     else {
-                        self.pending=false;
-                        self.leaving=false;
-                        self.report("Leave public lobby",data->ResultCode,true);
+                        self.report("Leave public lobby",data->ResultCode,false);
+                        self.finish_leave("Left public lobby");
                     }
                 });
         }
@@ -1141,11 +1201,14 @@ void EosMultiplayer::tick(std::uint64_t now_ms) {
         const auto overflow=std::move(self.overflow);self.overflow.clear();
         if(hosting())for(const auto& id:overflow)remove_member(id);
     }
-    if(!self.logged_in&&!self.authenticating&&self.next_login_retry_ms&&
+    if(!self.authenticating&&self.next_login_retry_ms&&
        now_ms>=self.next_login_retry_ms) {
         self.next_login_retry_ms=0;
-        self.device_login();
+        if(self.logged_in)self.login(true);
+        else self.device_login();
     }
+    if(self.lobby_attr_dirty&&!self.lobby_attr_pending&&now_ms>=self.next_lobby_attr_ms&&hosting())
+        self.update_lobby_attributes();
     if((self.roster_dirty||
         (self.next_roster_refresh_ms&&now_ms>=self.next_roster_refresh_ms))&&
        !self.current_lobby.empty()&&!self.leaving)
@@ -1175,6 +1238,7 @@ void EosMultiplayer::set_reserved_players(std::uint16_t mask) {
     const std::uint16_t next=std::uint16_t(mask&0xFu);
     if(impl_->reserved_players==next)return;
     impl_->reserved_players=next;impl_->roster_dirty=true;
+    if(hosting())impl_->update_lobby_attributes();
 }
 
 bool EosMultiplayer::remove_member(const std::string& peer) {

@@ -42,7 +42,7 @@ bool PlayersScreen::process_event(const SDL_Event &event){
         const auto free=std::find(slots_.begin(),slots_.end(),std::string());
         if(free==slots_.end())return true;
         const size_t p=size_t(free-slots_.begin());
-        *free=found->key;names_[p]=found->name;types_[p]=found->type;flash_[p]=ImGui::GetTime();
+        *free=found->key;names_[p]=found->name;types_[p]=found->type;flash_[p]=ImGui::GetCurrentContext()?ImGui::GetTime():0.0;
         std::cout<<"Players screen: P"<<p+1<<" joined with "<<found->name<<" ("<<found->type<<")"<<std::endl;
         return true;
     }

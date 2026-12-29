@@ -129,3 +129,7 @@ add_executable(gdl_pso_samplers_tests pso_samplers_tests.cpp)
 target_include_directories(gdl_pso_samplers_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_compile_features(gdl_pso_samplers_tests PRIVATE cxx_std_20)
 target_link_libraries(gdl_pso_samplers_tests PRIVATE d3d12 dxgi dxguid d3dcompiler_47 -static)
+
+add_executable(gdl_fx_history_tests fx_history_tests.cpp)
+target_include_directories(gdl_fx_history_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/.. ${CMAKE_CURRENT_SOURCE_DIR}/../scene)
+target_link_libraries(gdl_fx_history_tests PRIVATE d3d12 dxgi dxguid d3dcompiler_47 -static)

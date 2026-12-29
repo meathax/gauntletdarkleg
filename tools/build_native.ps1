@@ -351,6 +351,9 @@ if ($BuildRoot.TrimEnd('\','/') -ine ([IO.Path]::GetFullPath($DefaultBuildRoot))
 $Config = Join-Path $BuildRoot 'gdl_build.toml'
 Invoke-Checked $GdlPython @((Join-Path $GdlRoot 'tools\prepare_build_config.py'),'--config',(Join-Path $GdlRoot 'recomp\config\gdl.toml'),'--output',$Config,'--generated-dir',$Generated) 'Could not prepare isolated translator configuration'
 $CommonCMake = @('-G','Ninja','-DCMAKE_BUILD_TYPE=Release',"-DCMAKE_C_COMPILER=$GdlClang","-DCMAKE_CXX_COMPILER=$GdlClangXX","-DCMAKE_MAKE_PROGRAM=$GdlNinja")
+# Reuse objects compiled before, in any build folder.
+$GdlCcache = Join-Path (Split-Path -Parent $GdlClang) 'ccache.exe'
+if (Test-Path -LiteralPath $GdlCcache) { $CommonCMake += "-DCMAKE_C_COMPILER_LAUNCHER=$GdlCcache","-DCMAKE_CXX_COMPILER_LAUNCHER=$GdlCcache" }
 Invoke-Checked $GdlCMake (@('-S',$Vendor,'-B',$RecompilerBuild)+$CommonCMake) 'Recompiler configuration failed'
 Invoke-Checked $GdlCMake @('--build',$RecompilerBuild,'--target','N64RecompCLI','--parallel',"$Jobs") 'Recompiler build failed'
 Invoke-Checked (Join-Path $RecompilerBuild 'N64Recomp.exe') @($Config) 'Guest translation failed; inspect the selected generated directory/recomp_report.json'

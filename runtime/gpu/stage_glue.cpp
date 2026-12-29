@@ -421,7 +421,8 @@ void install_device_provider_early() {
     const bool streamline = (wanted && c.technique == upscale::Technique::Dlss) || fg == FrameGen::Dlss || reflex || always;
     if (const char* why = framegen_block_reason(nullptr); why && parse_framegen(var(nullptr, "GDL_FRAMEGEN", "off")) != FrameGen::Off && std::getenv("GDL_PRESENT_LOG"))
         std::fprintf(stderr, "FRAMEGEN requested %s: off, %s\n", var(nullptr, "GDL_FRAMEGEN", "off").c_str(), why);
-    if (!streamline && fg == FrameGen::Off) return;
+    // Always install GlueProvider when compiled with upscale support: with streamline=false and fg=Off it is a
+    // plain passthrough with zero Streamline/DLL load, and lets players enable FSR Frame Generation live in Options.
     // The module's own messages (why Streamline, DLSS or a DLL was refused) go to stderr with GDL_PRESENT_LOG.
     if (std::getenv("GDL_PRESENT_LOG")) upscale::setLogCallback([](int level, const char* message) { std::fprintf(stderr, "UPSCALE module[%d]: %s\n", level, message); });
     g_glue = new GlueProvider();

@@ -160,7 +160,7 @@ float3 fetch(float2 uv) {
     for (uint y = 0; y < mode.w; ++y)
         for (uint x = 0; x < mode.z; ++x) {
             float2 p = start + (float2(x, y) + 0.5) * fp / float2(mode.z, mode.w);
-            sum += pow(tex.SampleLevel(s_point, p * src_size.zw * uvs.xy, 0).rgb, 2.2);
+            sum += pow(max(tex.SampleLevel(s_point, p * src_size.zw * uvs.xy, 0).rgb, 0.0), 2.2);
         }
     return pow(sum / float(mode.z * mode.w), 1.0 / 2.2);
 }

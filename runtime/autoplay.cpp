@@ -257,18 +257,25 @@ class Bot final : public gdl::ReplayBot {
         bool order_assigned=false,order_rejoin=false;
         unsigned fighting_until=0,rest_until=0,approach_until=0,press_until=0,aside_until=0,footsteps_until=0;
         float ride_gap=0;
-        unsigned flanking=0,flank_retry=0,spread_since=0,spread_retry=0,strike_ready=0;
+        unsigned flanking=0,flank_retry=0,spread_since=0,spread_retry=0,strike_ready=0,slip_retry=0,slip_frame=0;
+        int slip_side=0;   // which way round a player who shuts it in (slip_past)
         float clearance=0;
         Heading lane_forward;
         unsigned lane_peers=0,crowded_since=0;
+        // A short walk to a clear shot. Keep the chosen side through the turn.
+        struct FiringSpot {uint32_t foe=0;unsigned until=0;float x=0,y=0,z=0;bool found=false;} spot;
         unsigned view_since=0,view_until=0,view_retry=0;
+        unsigned foe_at=0;                              // last frame it struck at a monster or had one to go for
         unsigned hop=0,trap_wait=0,trap_since=0;        // last step out of harm's way; waiting at a trap, and since when
+        unsigned hop_since=0,hop_shut_until=0;float hop_x=0,hop_z=0;int hop_dir=-1,hop_shut=0;   // ways off a trap that led nowhere
         unsigned run_shot=0;                            // the last throw begun while walking
         bool on_the_run=false,striking=false;           // this tick belongs to such a throw; its stick only aims a blow
         Heading aim;unsigned struck=0;                  // where the last blow went, and when
         int aim_next=0;unsigned aim_since=0;            // the side the foe has changed to, and since when
         int lane=0;
         bool closing=false,covering=false,tight=false;
+        unsigned bridge_retry=0;
+        bool crossing=false;
         Heading vel{},want_vel{};
         bool has_want=false;
     };
@@ -482,7 +489,7 @@ class Bot final : public gdl::ReplayBot {
         p.focus=target->id;
         return turn_and_fire(p,target->x,target->z);
     }
-    // Recent ground actually traversed by each human. Cleared at scene and seat changes.
+    // Recent ground actually traversed by each player. Cleared at scene and seat changes.
     struct Trail {
         struct Point {float x,y,z;bool moving=false;};
         std::array<Point,128> points{};
@@ -532,7 +539,12 @@ class Bot final : public gdl::ReplayBot {
             auto& t=trails[i];
             // Keep the approach while the human waits on a portal. The
             // rear rank may still need the last turn, stair or landing.
-            if(player_state(i)==PS_ON_EXIT&&is_human(i))continue;
+            if(player_state(i)==PS_ON_EXIT&&is_human(i)){
+                const auto a=G_PLAYERS+PLAYER_STRIDE*i+P_POS;
+                const Trail::Point q{rf(a),rf(a+4),rf(a+8)};
+                if(!r32(a-P_POS+0x850)&&!deck_at(q.x,q.y,q.z))t.deck=pl[i].deck=0;
+                continue;
+            }
             if(player_state(i)!=PS_PLAY){rider_pending[i]=false;t={};pl[i].deck=pl[i].waiting_for=0;continue;}
             const auto a=G_PLAYERS+PLAYER_STRIDE*i+P_POS;
             Trail::Point q{rf(a),rf(a+4),rf(a+8)};
@@ -617,8 +629,11 @@ class Bot final : public gdl::ReplayBot {
                     }
                 }
             }
-            if(is_comp(i)){t.count=0;continue;}
-            if(at_screen_edge(a-P_POS))t.edge_until=frames+30;
+            if(is_comp(i)){
+                // A mate who got up a ramp can show a stuck follower another line.
+                // Never replay a ride or an approach to a moving platform.
+                if(!brain_on||deck||pl[i].waiting_for){t.count=0;continue;}
+            }else if(at_screen_edge(a-P_POS))t.edge_until=frames+30;
             if(!deck||!t.count)t.dock=q;
             t.deck=deck;
             const auto head=t.head;
@@ -1280,6 +1295,7 @@ class Bot final : public gdl::ReplayBot {
         // not freed and allocated again: no heap churn over a long session.
         StepCache steps=std::move(nav.steps),mover_steps=std::move(nav.mover_steps);
         nav=Nav{};nav_fail.clear();
+        for(auto& r:resumes)r=RouteResume{};
         steps.clear();mover_steps.clear();nav.steps=std::move(steps);nav.mover_steps=std::move(mover_steps);
         nav.base=r32(H+4);nav.count=r32(H+0x60);
         if(!ptr(nav.base)||nav.count==0||nav.count>400000)return;
@@ -1540,8 +1556,9 @@ class Bot final : public gdl::ReplayBot {
         // A failed pursuit isn't permission to ignore the collision mesh.
         // Keep the exploration fallback for following a real player's trail
         // across incompletely mapped ground, but never for a missing landing.
+        const bool crossing=p.target==-3&&p.motion.crossing;
         if(is_comp(unsigned(&p-pl.data()))&&(p.deck||p.waiting_for||
-           (use_nav&&nav.ready&&(p.target==-4||careful(p)||p.pickup>=0))))return false;
+           (use_nav&&nav.ready&&(p.target==-4||careful(p)||p.pickup>=0||crossing))))return false;
         return plan_free(p,goal);
     }
     // Both A* planners run serially. Reuse a flat table across searches so
@@ -1815,7 +1832,10 @@ class Bot final : public gdl::ReplayBot {
                 if(!reserved.empty()&&reserved.count(column_key(cx,cz)))ng+=tactics.item_cost;
                 for(size_t j=0;j<nhumans;++j){
                     const auto& q=human_at[j];
-                    if(std::fabs(q.y-y)<1.5f&&std::hypot((cx+0.5f)*cell-q.x,(cz+0.5f)*cell-q.z)<human_room[j])ng+=8.f;
+                    if(std::fabs(q.y-y)<1.5f){
+                        const float hdx=(cx+0.5f)*cell-q.x,hdz=(cz+0.5f)*cell-q.z,hr=human_room[j];
+                        if(hdx*hdx+hdz*hdz<hr*hr)ng+=8.f;
+                    }
                 }
                 if(explore&&visited.count(c))ng+=0.45f;
                 if(!g.improve(c,ng,n.c))continue;
@@ -1828,6 +1848,9 @@ class Bot final : public gdl::ReplayBot {
         // when the full destination exceeds the bounded search.
         if(!found){
             p.unreachable=open.empty();p.deferrals=0;
+            // A partial route on this bank only leads to the rim. Wait for
+            // a bridge instead of edging closer to an unreachable leader.
+            if(p.unreachable&&p.target==-3&&p.motion.crossing)return false;
             // An unopened gate or missing bridge can separate the exit
             // from all reachable ground. Explore toward a reachable switch,
             // key or new area instead of repeatedly walking into the gate.
@@ -1956,7 +1979,7 @@ class Bot final : public gdl::ReplayBot {
     // Joystick direction that moves the player along world direction (dx,dz).
     int steer_player=-1;   // player being steered (split-screen camera choice)
     // Setting off on an outing, go round the player instead of shouldering past.
-    bool brushes_human(const Player& p,float dx,float dz) const {
+    bool brushes_human(const Player& p,float dx,float dz,bool combat=false) const {
         const float d2=dx*dx+dz*dz;
         if(d2<1e-4f)return false;
         const unsigned self=unsigned(&p-pl.data());
@@ -1966,9 +1989,27 @@ class Bot final : public gdl::ReplayBot {
             const float along=x*dx+z*dz;
             if(along<=0.f)continue;                     // moving apart
             const float t=std::min(1.f,along/d2);
-            if(std::hypot(x-t*dx,z-t*dz)<contact_distance(self,j)+0.3f)return true;
+            const float margin=(!combat&&brain_on)?1.1f:0.3f;
+            if(std::hypot(x-t*dx,z-t*dz)<contact_distance(self,j)+margin)return true;
         }
         return false;
+    }
+    // A clear shot to the leader does not put us on their bank. Only test the
+    // terrain here: loot, traffic and a temporarily blocked step should not
+    // break formation. nav_step caches the floor links used by the planner.
+    bool same_bank(const Player& p,float x,float y,float z){
+        const float dx=x-p.x,dz=z-p.z;
+        const int n=int(std::ceil(std::max(std::fabs(dx),std::fabs(dz))*2.f/cell));
+        Cell from=cell_of(p.x,p.z,p.y);
+        for(int i=1;i<=n;++i){
+            const float t=float(i)/n;
+            const int cx=int(std::floor((p.x+dx*t)/cell)),cz=int(std::floor((p.z+dz*t)/cell));
+            if(cx==cell_x(from)&&cz==cell_z(from))continue;
+            const float floor=nav_step(from,cx,cz);
+            if(!std::isfinite(floor))return false;
+            from=cell_key(cx,cz,layer_of(floor));
+        }
+        return std::fabs(height_of(cell_l(from))-y)<1.5f;
     }
     // Sweep a short steering segment through the same floor and wall map as A*.
     // Quarter-cell probes bound the cost; test both side cells on diagonal steps.
@@ -1978,7 +2019,7 @@ class Bot final : public gdl::ReplayBot {
         if(!(span<=32))return false;
         const int steps=int(std::ceil(span));
         const bool mapped=use_nav&&nav.ready;
-        if(p.roving&&brushes_human(p,dx,dz))return false;
+        if(p.roving&&brushes_human(p,dx,dz,ordered||p.target==-4))return false;
         for(int i=1;i<=steps;++i){
             const float t=float(i)/steps;
             const int cx=int(std::floor((p.x+dx*t)/cell)),cz=int(std::floor((p.z+dz*t)/cell));
@@ -2023,6 +2064,26 @@ class Bot final : public gdl::ReplayBot {
     float contact_distance(unsigned i,unsigned j) const {
         return body_spacing(i,j)*gdl::player_contact_scale;
     }
+    // How much further than a hero a big body reaches out past its collision
+    // circle: a golem's arms, a gargoyle's wings. The game stops only the
+    // circle, so nobody walks into the rest, but it stands in the way of the
+    // picture and looms over whoever is next to it. Zero for ordinary bodies.
+    float bulk(unsigned i) const {
+        const auto* form=form_tactics&&is_comp(i)?gdl::bestiary::active_form(i):nullptr;
+        return form?std::max(0.f,form->girth()-1.5f):0.f;
+    }
+    // The room two heroes leave each other when there is a choice. In a
+    // passage or a scrum the contact distance alone counts.
+    float elbow_room(unsigned i,unsigned j) const {return body_spacing(i,j)+0.5f*(bulk(i)+bulk(j));}
+    // A tall body between the camera and the player covers the player up.
+    bool hides_player(unsigned index,int seat,float ax,float az,float margin=0.f) const {
+        const float extra=bulk(index);
+        if(extra<0.75f||first_person(seat))return false;
+        const float yaw=stick_yaw(seat);
+        const auto lens=heading(4,std::sin(yaw),std::cos(yaw));   // stick down: towards the camera
+        const float along=ax*lens.x+az*lens.z,side=std::fabs(ax*lens.z-az*lens.x);
+        return along>0.3f&&along<5.5f+extra&&side<1.f+extra+margin;
+    }
     static constexpr float formation_range=8.5f,far_gap=10.5f;
     // A missed step in formation can just be a teammate crossing. When
     // separated, start the detour sooner so the leader can't pull away.
@@ -2046,7 +2107,7 @@ class Bot final : public gdl::ReplayBot {
             const float d=std::hypot(q.x-p.x,q.z-p.z);
             if(d>11.f||(use_nav&&nav.ready&&wall_between(p.x,p.y,p.z,q.x,q.y,q.z)))continue;
             group.peers|=1u<<i;
-            group.nearest=std::min(group.nearest,d-body_spacing(index,i));
+            group.nearest=std::min(group.nearest,d-elbow_room(index,i));
         }
         return group;
     }
@@ -2086,6 +2147,73 @@ class Bot final : public gdl::ReplayBot {
         }
         return false;
     }
+    // A player who stops with a companion between them and a wall, a corner or
+    // the end of a ledge shuts it in: no step away from them leads anywhere.
+    // Then it goes round them, close by, to the nearest side with room.
+    int slip_past(Player& p,unsigned index,const Neighbours& group,float hx,float hz,float radius){
+        auto& m=p.motion;
+        const float contact=contact_distance(index,unsigned(p.anchor));
+        const float dx=p.x-hx,dz=p.z-hz,dist=std::hypot(dx,dz);
+        const float reach=std::min((first_person(p.anchor)?4.6f:3.8f)+bulk(index),radius-0.3f);
+        if(!brain_on||contact<=0.f||dist<0.2f||dist>=(m.slip_side?reach-0.4f:std::max(2.8f,contact+0.8f))||frames<m.slip_retry||
+           frames-trails[p.anchor].last_step<12){m.slip_side=0;return -1;}
+        const auto clear=[&](float ax,float az,float bx,float bz){
+            for(unsigned j=0;j<4;++j)if((group.peers&(1u<<j))||
+                (int(j)!=p.anchor&&is_human(j)&&player_state(j)==PS_PLAY&&std::fabs(rider_pos[j].y-p.y)<1.5f)){
+                const auto& q=rider_pos[j];
+                const float now=std::hypot(ax-q.x,az-q.z),then=std::hypot(bx-q.x,bz-q.z);
+                if(then<now&&then<contact_distance(index,j)+0.2f)return false;
+            }
+            const float x=p.x,z=p.z;
+            p.x=ax;p.z=az;                       // corridor() starts where the companion stands
+            const bool open=corridor(p,cell_of(ax,az,p.y),bx,bz,cell_of(bx,bz,p.y),true);
+            p.x=x;p.z=z;
+            return open;
+        };
+        const float at=std::atan2(dz,dx);
+        const auto out=[&](float x,float z,float angle){return clear(x,z,hx+reach*std::cos(angle),hz+reach*std::sin(angle));};
+        // The stick has eight directions: the one nearest to (tx,tz) that stays on the floor and off the player.
+        const auto walk=[&](float tx,float tz){
+            const float yaw=steering_yaw(),sn=std::sin(yaw),cs=std::cos(yaw),len=std::max(0.01f,std::hypot(tx-p.x,tz-p.z));
+            int pick=-1;float best=0.15f;
+            // Pressed against an edge only a short step fits, and the bodies may brush: the game slides them apart.
+            for(const float reach:{0.5f,0.25f}){
+              const float keep=std::min(dist-(reach<0.5f?0.12f:0.02f),contact+0.12f);
+              for(int d=0;d<8;++d){
+                const auto v=heading(d,sn,cs);
+                const float merit=(v.x*(tx-p.x)+v.z*(tz-p.z))/len;
+                if(merit<=best)continue;
+                if(std::hypot(p.x+0.5f*reach*v.x-hx,p.z+0.5f*reach*v.z-hz)<keep||std::hypot(p.x+reach*v.x-hx,p.z+reach*v.z-hz)<keep||
+                   !clear(p.x,p.z,p.x+reach*v.x,p.z+reach*v.z))continue;
+                best=merit;pick=d;
+              }
+              if(pick>=0)break;
+            }
+            if(pick>=0)m.slip_frame=frames;       // polite_step lets it by at arm's length
+            return pick;
+        };
+        for(float turn:{0.f,0.5f,-0.5f})if(out(p.x,p.z,at+turn)){
+            if(!m.slip_side)return -1;            // never shut in: make_room finds the best place
+            return walk(hx+reach*std::cos(at+turn),hz+reach*std::sin(at+turn));
+        }
+        int best=0,side=0;float tx=0,tz=0;
+        for(const float ring:{std::max(contact+0.3f,std::min(dist,contact+0.6f)),contact+0.18f})if(!side)for(const int s:{1,-1}){
+            float x=p.x,z=p.z,first_x=0,first_z=0;
+            for(int k=1;k<=6;++k){
+                const float angle=at+0.5f*float(s*k),nx=hx+ring*std::cos(angle),nz=hz+ring*std::sin(angle);
+                if(!clear(x,z,nx,nz))break;
+                x=nx;z=nz;
+                if(k==1){first_x=x;first_z=z;}
+                if(!out(x,z,angle))continue;
+                const int cost=k+(m.slip_side&&m.slip_side!=s?3:0);   // no dithering between two equal ways
+                if(!side||cost<best){best=cost;side=s;tx=first_x;tz=first_z;}
+                break;
+            }
+        }
+        m.slip_side=side;
+        if(!side){m.slip_retry=frames+20;return -1;}
+        return walk(tx,tz);
+    }
     // Take a few steps into open ground when shoulder to shoulder. Score
     // the least clearance to ANY neighbour so we never trade one pile-up
     // for another. Keeping a wider release band lets the party settle.
@@ -2097,8 +2225,9 @@ class Bot final : public gdl::ReplayBot {
         const float guard_space=contact_distance(index,unsigned(p.anchor))+0.4f;
         const bool eye=first_person(p.anchor);
         const float personal=contact_distance(index,unsigned(p.anchor))>0.f&&!rally.left?
-            (brain_on?std::max(eye?3.4f:2.8f,guard_space+0.8f):std::max(3.4f,guard_space+1.0f)):0.f;
-        const bool too_close_human=personal>0.f&&dist<personal;
+            (brain_on?std::max(eye?4.6f:3.8f,guard_space+1.4f):std::max(3.4f,guard_space+1.0f))+bulk(index):0.f;
+        const bool hiding=personal>0.f&&wide&&hides_player(index,p.anchor,p.x-hx,p.z-hz);
+        const bool too_close_human=personal>0.f&&(dist<personal||hiding);
         const float eff_nearest=personal>0.f?std::min(group.nearest,dist-body_spacing(index,unsigned(p.anchor))):group.nearest;
         const bool pinned=wide&&against_wall(p.x,p.y,p.z,1.15f);
         if((group.nearest>=clearance&&!too_close_human&&!pinned)||frames<m.spread_retry){
@@ -2111,13 +2240,13 @@ class Bot final : public gdl::ReplayBot {
         if(!m.spread_since||eff_nearest>m.clearance+0.4f){
             m.clearance=eff_nearest;m.spread_since=frames;
         }
-        if(frames-m.spread_since>=10){
+        if(frames-m.spread_since>=10+unsigned(8.f*bulk(index))){  // the big ones have further to go
             m.spread_since=0;m.spread_retry=frames+35;
             return -1;
         }
         const Cell here=cell_of(p.x,p.z,p.y);
         const float yaw=steering_yaw(),sn=std::sin(yaw),cs=std::cos(yaw);
-        const float probe=pinned?1.25f:std::clamp((wide?2.7f:1.5f)-eff_nearest,0.5f,1.25f);
+        float probe=pinned?1.25f:std::clamp((wide?2.7f:1.5f)-eff_nearest,0.5f,1.25f);
         // A shared spawn point has no separation vector. Send the outer
         // two heroes to opposite sides, with the third backing off.
         int side=0;
@@ -2126,10 +2255,14 @@ class Bot final : public gdl::ReplayBot {
             if(std::hypot(q.x-p.x,q.z-p.z)<0.5f)side+=index>j?1:-1;
         }
         const Heading away=dist>0.1f?Heading{(p.x-hx)/dist,(p.z-hz)/dist}:Heading{1,0};
-        const float inner=std::min(dist+0.1f,rally.left?guard_space:
-            wide?std::max(brain_on?2.8f:3.4f,guard_space):std::max(brain_on?2.6f:2.8f,body_spacing(index,unsigned(p.anchor))+0.8f));
+        // Off a wall first, even if that brings it no further from the player.
+        const float inner=std::min(dist+(pinned&&dist>4.f?-0.25f:0.1f),rally.left?guard_space:
+            wide?std::max((brain_on?3.8f:3.4f)+(hiding||group.nearest<0.f?0.f:bulk(index)),guard_space):std::max(brain_on?3.5f:2.8f,body_spacing(index,unsigned(p.anchor))+0.8f));
         float best=-1e6f;int pick=-1;
-        for(int n=0;n<8;++n){
+        // Where a full stride leaves the stair, a half one may not.
+        const int tries=brain_on&&too_close_human&&dist<2.8f+bulk(index)?16:8;
+        for(int n=0;n<tries;++n){
+            if(n==8){if(pick>=0)break;probe=0.5f;}
             const int dir=(n+int(index)*3)%8;
             const auto v=heading(dir,sn,cs);
             // A neighbour moving away can reverse the best escape from
@@ -2138,18 +2271,31 @@ class Bot final : public gdl::ReplayBot {
             const float x=p.x+v.x*probe,z=p.z+v.z*probe;
             const float gap=std::hypot(hx-x,hz-z);
             if(gap>radius||gap<inner)continue;
-            float space=personal>0.f?gap-body_spacing(index,unsigned(p.anchor)):100.f;
+            float space=personal>0.f?gap-body_spacing(index,unsigned(p.anchor)):100.f,touch=space;   // touch: bodies, not wings
             for(unsigned j=0;j<4;++j)if((group.peers&(1u<<j))||
                 (int(j)!=p.anchor&&is_human(j)&&player_state(j)==PS_PLAY&&std::fabs(rider_pos[j].y-p.y)<1.5f)){
                 const auto& q=rider_pos[j];
-                space=std::min(space,std::hypot(x-q.x,z-q.z)-body_spacing(index,j));
+                const float apart=std::hypot(x-q.x,z-q.z);
+                space=std::min(space,apart-elbow_room(index,j));
+                touch=std::min(touch,apart-body_spacing(index,j));
             }
-            const bool cramped=wide&&against_wall(x,p.y,z,1.35f);
-            if(cramped&&!pinned&&eff_nearest>=0.f)continue;
-            if(space<eff_nearest+0.2f*probe&&(!pinned||cramped||space<0.f))continue;
-            float merit=space-0.2f*std::fabs(gap-(brain_on?(wide?4.2f:3.6f):wide?6.8f:5.4f));
+            const bool ledge=wide&&use_nav&&nav.ready&&!corridor(p,here,x+v.x*1.2f,z+v.z*1.2f,cell_of(x+v.x*1.2f,z+v.z*1.2f,p.y),true);
+            const bool cramped=(wide&&against_wall(x,p.y,z,1.35f))||ledge;
+            // On a stair or a ledge every way is a tight one. Back off along
+            // it rather than stand against the player.
+            if(cramped&&!pinned&&eff_nearest>=0.f&&!(brain_on&&too_close_human&&dist<2.8f+bulk(index)))continue;
+            const bool covers=hides_player(index,p.anchor,x-hx,z-hz,0.4f);
+            if(space<eff_nearest+0.2f*probe&&(!pinned||cramped||touch<0.f)&&(!hiding||touch<0.f))continue;
+            float merit=space-0.2f*std::fabs(gap-(brain_on?(wide?5.2f:4.5f):wide?6.8f:5.4f)-bulk(index));
+            if(covers)merit-=hiding?0.6f:1.5f;
+            if(hiding) { // round the player to the nearer side, out of the camera's line
+                const float yaw=stick_yaw(p.anchor);
+                const auto lens=heading(4,std::sin(yaw),std::cos(yaw));
+                const float across=(p.x-hx)*lens.z-(p.z-hz)*lens.x,turn=v.x*lens.z-v.z*lens.x;
+                merit+=1.2f*(std::fabs(across)>0.2f?(across>0?turn:-turn):(index&1)?turn:-turn)-0.4f*(v.x*lens.x+v.z*lens.z);
+            }
             if(cramped)merit-=pinned?2.5f:1.25f;
-            if(eye&&gap<6.f&&before_eye(p.anchor,x-hx,z-hz,0.6f))merit-=1.5f;
+            if(eye&&gap<7.f&&before_eye(p.anchor,x-hx,z-hz,0.6f))merit-=1.5f;
             if(side)merit+=side*(v.x*away.z-v.z*away.x);
             if(m.last_step&&frames-m.last_step<=5)merit+=0.45f*dot(m.last,v);
             if(merit<=best||(frames<m.blocked_until&&dot(v,m.blocked)>0.8f)||
@@ -2171,7 +2317,7 @@ class Bot final : public gdl::ReplayBot {
     int leave_view(Player& p,unsigned index,const Neighbours& group,float hx,float hz){
         auto& m=p.motion;
         const float ax=p.x-hx,az=p.z-hz,gap=std::hypot(ax,az);
-        if(!first_person(p.anchor)||gap<0.5f||gap>6.f||!before_eye(p.anchor,ax,az,frames<m.view_until?0.5f:0.7f)){
+        if(!first_person(p.anchor)||gap<0.5f||gap>7.f||!before_eye(p.anchor,ax,az,frames<m.view_until?0.5f:0.7f)){
             m.view_since=0;return -1;
         }
         if(!m.view_since)m.view_since=frames;
@@ -2192,7 +2338,7 @@ class Bot final : public gdl::ReplayBot {
                 if(next<now&&next<body_spacing(index,j)+0.3f)taken=true;
             }
             // Real room, or a narrow walk has it shuffle from edge to edge.
-            if(taken||!room_to_step(p,v,2.f))continue;
+            if(taken||!polite_step(p,index,v)||!room_to_step(p,v,2.f))continue;
             m.view_until=frames+8;
             return dir;
         }
@@ -2220,7 +2366,8 @@ class Bot final : public gdl::ReplayBot {
         if(!(len>0.01f))return -1;
         fx/=len;fz/=len;
         const float ax=p.x-human.x,az=p.z-human.z;
-        const float across=ax*fz-az*fx,clearance=std::max(1.55f,contact+0.35f);
+        const float across=ax*fz-az*fx;
+        const float clearance=brain_on?std::max(first_person(p.anchor)?2.6f:2.2f,contact+0.85f)+0.5f*bulk(index):std::max(1.55f,contact+0.35f);
         const float ahead=ax*fx+az*fz;
         if(ahead<=0.f||std::fabs(across)>=clearance)return -1;
         const float yaw=steering_yaw(),sn=std::sin(yaw),cs=std::cos(yaw);
@@ -2279,6 +2426,7 @@ class Bot final : public gdl::ReplayBot {
         auto& m=p.motion;
         const unsigned index=unsigned(&p-pl.data());
         const auto asked=buttons;
+        if(buttons&FIGHT)p.motion.foe_at=frames;
         buttons=mind_shots(p,index,mind_traps(p,index,buttons));
         if(m.striking&&buttons==asked){                 // it only aims: no walk to smooth out or to brake
             m.vel={};m.turn_since=0;m.run_start=frames;
@@ -2531,7 +2679,7 @@ class Bot final : public gdl::ReplayBot {
             const float dx=x-h.x,dz=z-h.z,d=std::hypot(dx,dz);
             if(!std::isfinite(d+y)||d<1.9f||d>7.5f||std::fabs(y-h.y)>1.5f)return;
             const float back=-(dx*fx+dz*fz),side=dx*fz-dz*fx;
-            float cost=std::fabs(back-2.8f)+std::fabs(std::fabs(side)-2.2f)+std::fabs(y-h.y);
+            float cost=std::fabs(back-3.8f)+std::fabs(std::fabs(side)-2.8f)+std::fabs(y-h.y);
             if(side*wing<0)cost+=0.4f;
             if(walked)cost-=0.65f;
             candidates.push_back({x,y,z,cost,walked});
@@ -2541,7 +2689,7 @@ class Bot final : public gdl::ReplayBot {
             if(!q.moving)offer(q.x,q.y,q.z,true);
         }
         if(use_nav&&nav.ready){
-            for(float rad:{3.6f,2.8f,4.6f,2.3f})for(int k=0;k<16;++k){
+            for(float rad:{4.4f,3.6f,5.2f,2.8f})for(int k=0;k<16;++k){
                 const float angle=back_ang+float(k)*0.39269908f;
                 const float x=h.x+std::sin(angle)*rad,z=h.z+std::cos(angle)*rad;
                 float y=h.y;
@@ -2640,7 +2788,11 @@ class Bot final : public gdl::ReplayBot {
     // anywhere: caught on scenery the map does not have. Try another way out
     // (a new direction each time) and plan again from there.
     void unstick(Player& p,unsigned index){
-        if(p.anchor<0||p.anchor>3||p.target!=-3||p.roving||p.deck||p.waiting_for||rally.directed){
+        // Waiting at a rim for a bridge is not being caught. A hero who has just
+        // bumped into something is no such case, even if the edges that bumping
+        // closed leave no route and the leader stands right behind a wall.
+        const bool at_rim=p.motion.crossing&&p.unreachable&&(!p.shut_at||frames-p.shut_at>=180);
+        if(p.anchor<0||p.anchor>3||p.target!=-3||p.roving||p.deck||p.waiting_for||at_rim||rally.directed){
             p.stuck_since=0;return;
         }
         const auto& h=rider_pos[p.anchor];
@@ -2696,6 +2848,22 @@ class Bot final : public gdl::ReplayBot {
         nav_fail.erase(edge_key(here,goal)^uint64_t(careful(p)?1:homeward(p)?2:0));
         return find_way_out(p,here,8);
     }
+    bool on_shared_plate(const Player& p) const {
+        if(p.target!=-3||party_switches.empty())return false;
+        for(auto slot:party_switches){
+            const auto& sw=items[slot];
+            if(std::fabs(sw.y-p.y)<1.5f&&std::hypot(sw.x-p.tx,sw.z-p.tz)<1.8f)return true;
+        }
+        return false;
+    }
+    bool unlocking_door(const Player& p) const {
+        if(p.target!=-3||doors.empty())return false;
+        for(auto slot:doors){
+            const auto& d=items[slot];
+            if(std::fabs(d.y-p.y)<=2.f&&std::hypot(d.x-p.tx,d.z-p.tz)<1.8f)return true;
+        }
+        return false;
+    }
     int steer_walk(Player& p,Cell here,float dx,float dz,bool escape) {
         const float d=std::hypot(dx,dz);
         if(d<0.001f)return -1;
@@ -2707,6 +2875,8 @@ class Bot final : public gdl::ReplayBot {
         // doorway can't steer the front hero away from it.
         float avoid_x=0,avoid_z=0,avoid_limit=0.45f;
         const auto index=unsigned(&p-pl.data());
+        const bool shared_plate=on_shared_plate(p);
+        const bool close_goal=shared_plate||unlocking_door(p)||p.pickup>=0||p.target==-8||p.target==-4;
         const bool in_formation=!escape&&!p.motion.tight&&!p.deck&&!p.waiting_for&&
             (p.target==-3||p.target==-4||p.target==-7||p.target==-9)&&p.anchor>=0&&
             std::hypot(p.x-rider_pos[p.anchor].x,p.z-rider_pos[p.anchor].z)<12.f;
@@ -2718,24 +2888,27 @@ class Bot final : public gdl::ReplayBot {
             frames-p.motion.bearing_since>6&&p.motion.last_step&&frames-p.motion.last_step<=4&&std::fabs(offset)>0.5f;
         for(unsigned j=0;j<4;++j){
             if(&p==&pl[j]||player_state(j)!=PS_PLAY)continue;
+            if(shared_plate&&is_human(j))continue;
             const float x=p.x-rider_pos[j].x,z=p.z-rider_pos[j].z;
             const float dist2=x*x+z*z;
             const bool peer=in_formation&&!is_human(j);
+            const bool wide_human=brain_on&&!escape&&!p.motion.tight&&!rally.left&&!p.deck&&!p.waiting_for&&!close_goal&&is_human(j);
             if(dist2>=36.f||dist2<0.001f||std::fabs(p.y-rider_pos[j].y)>1.5f||
                x*dx+z*dz>=(peer?rear_margin*d:0.f))continue;
-            const float clearance=std::max(1.5f,contact_distance(index,j)+(peer?peer_margin:1.0f));
+            const float margin=peer?peer_margin:wide_human?(first_person(int(j))?3.0f:2.5f):1.0f;
+            const float clearance=std::max(1.5f,contact_distance(index,j)+margin);
             if(dist2>=clearance*clearance)continue;
-            if(peer){
+            if(peer||wide_human){
                 const auto& q=rider_pos[j];
                 if(q.moving||(use_nav&&nav.ready&&wall_between(p.x,p.y,p.z,q.x,q.y,q.z)))continue;
-                avoid_limit=0.72f;
+                avoid_limit=std::max(avoid_limit,wide_human?0.78f:0.72f);
             }
             const float distance=std::sqrt(dist2);
-            const float strength=(clearance/distance-1.f)*(peer?1.65f:1.f);
+            const float strength=(clearance/distance-1.f)*((peer||wide_human)?1.65f:1.f);
             avoid_x+=x*strength;avoid_z+=z*strength;
             // Directly head-on, repulsion alone points straight backwards.
             // Both heroes pass on the same side relative to their own heading.
-            if(!escape&&int(j)!=p.anchor&&std::fabs(x*dz-z*dx)<0.55f*d){
+            if(!escape&&(int(j)!=p.anchor||wide_human)&&std::fabs(x*dz-z*dx)<0.55f*d){
                 const float pass=std::min(1.f,clearance-distance)/d;
                 avoid_x-=dz*pass;avoid_z+=dx*pass;
             }
@@ -2761,12 +2934,13 @@ class Bot final : public gdl::ReplayBot {
             if(!escape&&frames<p.motion.blocked_until&&dot(v,p.motion.blocked)>0.8f)continue;
             if(merit<=score)continue;
             if(in_formation){
-                for(unsigned j=0;j<4;++j)if(j!=index&&is_comp(j)&&player_state(j)==PS_PLAY){
+                for(unsigned j=0;j<4;++j)if(j!=index&&(is_comp(j)||(brain_on&&!rally.left&&!close_goal&&is_human(j)))&&player_state(j)==PS_PLAY){
                     const auto& q=rider_pos[j];
                     const float x=q.x-p.x,z=q.z-p.z;
                     if(std::fabs(q.y-p.y)>1.5f||x*vx+z*vz<=0||x*x+z*z>36.f)continue;
                     const float separation=std::hypot(x-vx*1.35f,z-vz*1.35f);
-                    merit-=std::max(0.f,4.f-separation)*0.18f;
+                    const float target_sep=is_human(j)?(first_person(int(j))?5.0f:4.5f):4.f;
+                    merit-=std::max(0.f,target_sep-separation)*(is_human(j)?0.24f:0.18f);
                 }
                 if(merit<=score)continue;
             }
@@ -2975,7 +3149,7 @@ class Bot final : public gdl::ReplayBot {
     static bool melee_class(int c){return (c&2)==0;}   // Warrior, Valkyrie, Dwarf, Knight
     bool melee_seat(unsigned seat,int c) const {
         if(const auto* f=gdl::bestiary::active_form(seat))
-            return !f->specialist()&&!(form_tactics&&f->casts());
+            return form_tactics?!form_plan(seat,*f).shoots:!f->specialist();
         return melee_class(c);
     }
     static bool food(const Item &i){return i.cls==1&&i.sub==3;}
@@ -3003,7 +3177,7 @@ class Bot final : public gdl::ReplayBot {
         }
         offer.seen=samples;
         unsigned nearby=0;
-        bool claimed=false;
+        bool shared_claimed=false,claimed=false;
         for(unsigned j=0;j<4;++j)if(is_human(j)&&player_state(j)==PS_PLAY){
             const auto& q=rider_pos[j];
             if(std::fabs(q.y-i.y)>=3.f)continue;
@@ -3018,10 +3192,11 @@ class Bot final : public gdl::ReplayBot {
                 offer.approached=offer.since=frames;
                 offer.distance[j]=gap;
             }else if(gap>offer.distance[j])offer.distance[j]=gap;
-            if(gap<1.75f||hp<tactics.retreat_health)claimed=true;
+            if(gap<1.75f||hp<tactics.retreat_health)shared_claimed=true;
         }
-        if(nearby!=offer.nearby||claimed)offer.since=frames;
+        if(nearby!=offer.nearby||shared_claimed)offer.since=frames;
         offer.nearby=nearby;
+        claimed|=shared_claimed;
         // An emergency meal can skip the 1.5 s wait unless someone is
         // actively reaching for it. Keep that claim between their steps.
         const bool urgent=food(i)&&p.hp<tactics.retreat_health;
@@ -3037,10 +3212,18 @@ class Bot final : public gdl::ReplayBot {
         if(i.sub==0x29)return r16(i.record+0xC6)>0;
         return i.sub!=0x1E&&i.sub!=0x28&&(i.sub<0x2A||i.sub>0x2D)&&i.sub!=0x31&&(i.sub<0x33||i.sub>0x35);
     }
+    // Predict a shot from a possible firing position using the same collision
+    // rules as a real attack. Only the current position has a touched item.
+    struct ShotOrigin {
+        float x,y,z;
+        const Player* player=nullptr;
+        ShotOrigin(const Player& p):x(p.x),y(p.y),z(p.z),player(&p){}
+        ShotOrigin(float x,float y,float z):x(x),y(y),z(z){}
+    };
     // Would a shot from the hero to (tx,tz) meet the item first? Judged by the
     // shape the game tests, a cylinder or a box, grown by the missile. The
     // last stretch is the target's own body.
-    bool stops_shot(const Item& i,const Player& p,float tx,float tz) const {
+    bool stops_shot(const Item& i,const ShotOrigin& p,float tx,float tz) const {
         if(std::fabs(i.y-p.y)>3.f)return false;
         float dx=tx-p.x,dz=tz-p.z;
         const float len=std::hypot(dx,dz),part=len>1.5f?(len-1.5f)/len:0.f;
@@ -3062,7 +3245,7 @@ class Bot final : public gdl::ReplayBot {
                slab(oz*ax-ox*az,dz*ax-dx*az,rf(i.definition+0x18)+0.5f)&&current_item(i);
     }
     // A hit sets a potion on the ground off: a weak blast, and nobody gets it.
-    bool potion_in_line(const Player &p,float tx,float tz) const {
+    bool potion_in_line(const ShotOrigin& p,float tx,float tz) const {
         for(size_t slot:potion_slots)if(stops_shot(items[slot],p,tx,tz))return true;
         return false;
     }
@@ -3136,6 +3319,7 @@ class Bot final : public gdl::ReplayBot {
         const float body=trap_body(index),yaw=steering_yaw(),sn=std::sin(yaw),cs=std::cos(yaw);
         int best=-1;float cost=1e9f;
         for(int dir=0;dir<8;++dir){
+            if(frames<p.motion.hop_shut_until&&(p.motion.hop_shut>>dir&1))continue;
             const auto v=heading(dir,sn,cs);
             float far=0;
             for(float s=0.7f;s<=4.3f&&far<=0.f;s+=0.7f)if(clear_of_traps(p.x+s*v.x,p.y,p.z+s*v.z,body))far=s;
@@ -3166,7 +3350,18 @@ class Bot final : public gdl::ReplayBot {
                 for(float s=0.7f;s<=2.9f;s+=0.7f)if(clear_of_traps(p.x+s*v.x,p.y,p.z+s*v.z,body)&&!foe_bars(p,v,s))return buttons;
             }
         }
-        const int dir=way_off_trap(p,index);
+        int dir=way_off_trap(p,index);
+        // Something the map does not show can bar the way (the trap's own housing, desert-c1): then another one.
+        // A body thrown about by the fire itself does not count.
+        auto& m=p.motion;
+        if(dir!=m.hop_dir||frames-m.hop>2||std::hypot(p.x-m.hop_x,p.z-m.hop_z)>0.3f||
+           r32(G_PLAYERS+PLAYER_STRIDE*index+P_ACTION)==104u){
+            m.hop_dir=dir;m.hop_since=frames;m.hop_x=p.x;m.hop_z=p.z;
+        }else if(dir>=0&&frames-m.hop_since>=8){
+            if(frames>=m.hop_shut_until)m.hop_shut=0;
+            m.hop_shut|=1<<dir;m.hop_shut_until=frames+150;
+            dir=m.hop_dir=way_off_trap(p,index);m.hop_since=frames;
+        }
         if(dir<0)return buttons;
         p.motion.has_want=false;p.motion.hop=frames;
         return DIR_BUTTONS[dir];
@@ -3252,7 +3447,7 @@ class Bot final : public gdl::ReplayBot {
         const bool sore=rf(0x8021CF58u)<rf(self+0x874);
         const auto burn=[&](Heading v){
             float sum=0;
-            if(!sore)for(const auto& b:blasts)sum+=b.toll(p.x-b.x,p.z-b.z,pace*v.x,pace*v.z,body,when);
+            if(!sore)for(const auto& b:blasts)if(std::fabs(b.y-p.y)<=4.5f)sum+=b.toll(p.x-b.x,p.z-b.z,pace*v.x,pace*v.z,body,when);
             return sum;
         };
         const float scorch=burn(want);
@@ -3309,10 +3504,10 @@ class Bot final : public gdl::ReplayBot {
         }
         return false;
     }
-    bool barrel_draws_fire(const Player& p,float tx,float tz) const {
+    bool barrel_draws_fire(const ShotOrigin& p,float tx,float tz) const {
         if(explosive_slots.empty())return false;
         const float dx=tx-p.x,dz=tz-p.z,d=std::max(0.01f,std::hypot(dx,dz));
-        const auto touched=r32(G_PLAYERS+PLAYER_STRIDE*uint32_t(&p-&pl[0])+0x838);
+        const auto touched=p.player?r32(G_PLAYERS+PLAYER_STRIDE*uint32_t(p.player-pl.data())+0x838):0u;
         return sets_off_barrel(p.x,p.y,p.z,touched,{dx/d,dz/d},d)||sets_off_barrel(p.x,p.y,p.z,touched,heading(stick_for(dx,dz)),d);
     }
     // Go round a target to where no barrel draws the blow: the shorter way, and away from the barrel.
@@ -3337,7 +3532,7 @@ class Bot final : public gdl::ReplayBot {
                 for(unsigned j=0;j<4;++j)if(j!=index&&player_state(j)==PS_PLAY)
                     free=free&&std::hypot(rider_pos[j].x-x,rider_pos[j].z-z)>contact_distance(index,j)+0.3f;
                 if(free&&use_nav&&nav.ready){
-                    const int col=column(int(std::floor(x)),int(std::floor(z)));
+                    const int col=column(int(std::floor(x/cell)),int(std::floor(z/cell)));
                     free=false;
                     if(col>=0&&!wall_between(x,p.y,z,tgt.x,tgt.y,tgt.z))
                         for(const float f:nav.floors[size_t(col)])free|=std::fabs(f-p.y)<1.5f;
@@ -3362,7 +3557,7 @@ class Bot final : public gdl::ReplayBot {
         }
         return sets_off_barrel(p.x,p.y,p.z,r32(G_PLAYERS+PLAYER_STRIDE*uint32_t(&p-&pl[0])+0x838),v,first);
     }
-    bool shot_obstructed(const Player& p,float tx,float tz,bool melee_close=false) const {
+    bool shot_obstructed(const ShotOrigin& p,float tx,float tz,bool melee_close=false) const {
         if(barrel_draws_fire(p,tx,tz)||potion_in_line(p,tx,tz))return true;
         for(size_t slot:prop_slots){
             const auto& i=items[slot];
@@ -3405,7 +3600,7 @@ class Bot final : public gdl::ReplayBot {
             look=-1;
             float best=-1.f;
             if(const float y=caught(now);y>=0.f){look=8;best=y+1.5f;}      // a turn takes a moment
-            if(p.rage>=55.f)for(int dir=0;dir<8;++dir){
+            if(form_rage(p)>=60.f)for(int dir=0;dir<8;++dir){
                 const auto v=heading(dir);
                 if(const float y=caught(v);y>=0.f&&y+0.5f*dot(v,now)>best){look=dir;best=y+0.5f*dot(v,now);}
             }
@@ -3441,7 +3636,7 @@ class Bot final : public gdl::ReplayBot {
     // Player shots go through heroes, but for a few levels (MissileLaunch, level flags 1 and 2).
     bool shots_hurt_heroes() const {return (r32(r32(G_LEVEL_RECORD))&3u)!=0;}
     // A hero in the line of fire or, for a bomb, near where it goes off.
-    bool hero_in_fire(const Player& p,unsigned index,const gdl::bestiary::Plan& plan,const Enemy& e,bool humans) const {
+    bool hero_in_fire(const ShotOrigin& p,unsigned index,const gdl::bestiary::Plan& plan,const Enemy& e,bool humans) const {
         const float dx=e.x-p.x,dz=e.z-p.z,len=std::max(0.01f,std::hypot(dx,dz));
         for(unsigned j=0;j<4;++j){
             if(j==index||player_state(j)!=PS_PLAY||(humans&&is_comp(j))||std::fabs(rider_pos[j].y-e.y)>4.f)continue;
@@ -3452,10 +3647,11 @@ class Bot final : public gdl::ReplayBot {
     }
     // A bomb is lobbed (MissileAimArc: gravity 35, the enemies' bomb flies 20 units a second): over
     // chests, potions and barrels near the thrower, not over what stands at the target's feet.
-    bool lob_obstructed(const Player& p,unsigned index,const Enemy& e) const {
+    bool lob_obstructed(const ShotOrigin& p,unsigned index,const Enemy& e) const {
         if(barrel_draws_fire(p,e.x,e.z))return true;
         const float dx=e.x-p.x,dz=e.z-p.z,len=std::max(0.01f,std::hypot(dx,dz)),apex=35.f/3200.f*len*len;
-        const float hand=p.y+2.5f+rf(r32(0x80226C30u+4*index)+0x5Cu);      // PlayerData +0x58: where it lets go
+        const uint32_t pdata=r32(0x80226C30u+4*index);
+        const float hand=p.y+2.5f+(ptr(pdata)?rf(pdata+0x5Cu):0.f);      // PlayerData +0x58: where it lets go
         const auto stops=[&](const Item& i){
             if(!stops_shot(i,p,e.x,e.z))return false;
             const float ax=rf(i.record+0x08),az=rf(i.record+0x10),ux=dx/len,uz=dz/len;
@@ -3472,6 +3668,52 @@ class Bot final : public gdl::ReplayBot {
         return false;
     }
     bool shut_item(const Item& i) const {return !(r16(i.record+0xAC)&1)&&!(r16(i.record+0xB0)&0xff);}
+    // Look past cover before turning to face the target. Turning moves a
+    // hero forward, undoing a blind sidestep every few frames. Try both
+    // sides and reject points that would put the shot or the walk at risk.
+    bool line_up_shot(Player& p,unsigned index,const Enemy& e,const gdl::bestiary::Plan& plan,
+                      float range,float least,float limit){
+        if(!brain_on||!use_nav||!nav.ready||p.anchor<0||p.anchor>=4||p.deck||p.waiting_for||e.fuse)return false;
+        const float dx=e.x-p.x,dz=e.z-p.z,d=std::hypot(dx,dz);
+        if(d<1.f||std::fabs(e.y-p.y)>3.f)return false;
+        const auto& leader=rider_pos[p.anchor];
+        const float radius=e.generator>=0?1.f:e.r;
+        const Cell here=cell_of(p.x,p.z,p.y);
+        const auto clear=[&](const ShotOrigin& q){
+            const float gap=std::hypot(e.x-q.x,e.z-q.z)-radius;
+            const Cell at=cell_of(q.x,q.z,q.y);
+            if(gap<least||gap>range||std::hypot(q.x-leader.x,q.z-leader.z)>limit||
+               std::fabs(q.y-e.y)>3.f||std::fabs(q.y-p.y)>1.25f||closed_column(cell_x(at),cell_z(at),q.y)||
+               !clear_of_traps(q.x,q.y,q.z,trap_body(index))||crosses_trap(p.x,p.z,q.x,q.z))return false;
+            for(unsigned j=0;j<4;++j)if(j!=index&&player_state(j)==PS_PLAY){
+                const auto& mate=rider_pos[j];
+                if(std::fabs(q.y-mate.y)<2.f&&std::hypot(mate.x-q.x,mate.z-q.z)<contact_distance(index,j)+.5f)return false;
+            }
+            if(brushes_human(p,q.x-p.x,q.z-p.z,true)||(shots_hurt_heroes()&&hero_in_fire(q,index,plan,e,false)))return false;
+            if(plan.blast>0.f?lob_obstructed(q,index,e):shot_obstructed(q,e.x,e.z))return false;
+            return !wall_between(q.x,q.y,q.z,e.x,e.y,e.z)&&corridor(p,here,q.x,q.z,at,true,true);
+        };
+        auto& spot=p.motion.spot;
+        const auto walk=[&]{
+            p.target=-4;p.tx=spot.x;p.tz=spot.z;p.goal_y=spot.y;
+            return true;
+        };
+        if(spot.foe==e.id&&frames<spot.until){
+            if(!spot.found)return false;
+            if(std::hypot(p.x-spot.x,p.z-spot.z)>.35f&&clear({spot.x,spot.y,spot.z}))return walk();
+        }
+        spot={e.id,frames+think_every};
+        const float side=(index&1)?1.f:-1.f,ux=dx/d,uz=dz/d;
+        for(float offset:{1.5f,3.f,4.5f,6.f})for(float advance:{0.f,.5f,1.f})for(float sign:{side,-side}){
+            if(search_spent())return false;
+            const float x=p.x+offset*(advance*ux-sign*uz),z=p.z+offset*(advance*uz+sign*ux);
+            const float y=ground_under(x,p.y,z);
+            if(!clear({x,y,z}))continue;
+            spot={e.id,frames+30,x,y,z,true};
+            return walk();
+        }
+        return false;
+    }
     gdl::bestiary::Target form_target(const Player& p,unsigned index,const gdl::bestiary::Plan& plan,const Enemy& e,float dc,float dh) const {
         gdl::bestiary::Target t;
         const unsigned slot=(e.id-G_ENEMIES)/ENEMY_STRIDE;
@@ -3827,12 +4069,34 @@ class Bot final : public gdl::ReplayBot {
     // arm's length turns aside to the nearest direction that keeps clear, or
     // the hero stands. Moving off, or passing at a safe distance, is fine.
     bool polite_step(const Player& p,unsigned index,Heading v) const {
-        constexpr float room=1.95f,look=1.2f;
-        for(unsigned j=0;j<4;++j){
+        const bool shared_plate=on_shared_plate(p);
+        const bool door_goal=unlocking_door(p);
+        const bool pickup_goal=p.pickup>=0;
+        const bool tight_goal=door_goal||pickup_goal||p.target==-8;
+        const bool tight_room=!brain_on||p.motion.tight||shared_plate||tight_goal||p.target==-4||p.focus!=0;
+        const float base_look=tight_goal?std::min(1.2f,std::max(0.35f,std::hypot(p.tx-p.x,p.tz-p.z))):tight_room?1.2f:1.5f;
+        if(!shared_plate)for(unsigned j=0;j<4;++j){
             if(!is_human(j)||player_state(j)!=PS_PLAY)continue;
+            if(p.motion.slip_frame==frames&&int(j)==p.anchor)continue;   // slip_past keeps its own distance
             const auto& q=rider_pos[j];
             const float x=q.x-p.x,z=q.z-p.z,now=std::hypot(x,z);
-            if(std::fabs(q.y-p.y)>1.5f||now>room+look)continue;
+            if(std::fabs(q.y-p.y)>1.5f)continue;
+            // When trailing an advancing human in the same direction they walk,
+            // do not project a long static buffer ahead or FP followers stutter.
+            bool trailing=false;
+            if(!tight_room&&p.target==-3&&trails[j].count>=3&&frames-trails[j].last_step<=9){
+                const auto prev=trails[j].back(std::min(3u,trails[j].count-1));
+                const float tx=q.x-prev.x,tz=q.z-prev.z,travel=std::hypot(tx,tz);
+                if(!prev.moving&&travel>=1.25f){
+                    const float fx=tx/travel,fz=tz/travel;
+                    trailing=x*fx+z*fz>0.35f*now&&v.x*fx+v.z*fz>0.5f;
+                }
+            }
+            const float look=trailing?0.35f:base_look;
+            const float room=pickup_goal?1.65f:
+                (door_goal||p.target==-8)?std::min(1.65f,std::max(1.35f,contact_distance(index,j)+0.15f)):
+                tight_room?1.95f:(first_person(int(j))?3.2f:2.6f);
+            if(now>room+look)continue;
             const float t=std::clamp(x*v.x+z*v.z,0.f,look),after=std::hypot(x-t*v.x,z-t*v.z);
             if(after<now-0.01f&&after<room)return false;
         }
@@ -3869,7 +4133,9 @@ class Bot final : public gdl::ReplayBot {
         p.motion.vel={};
         // Continue passing on the same side while the human crosses our route.
         const int side=dot(heading((dir+1)%8,sn,cs),p.motion.last)>=dot(heading((dir+7)%8,sn,cs),p.motion.last)?1:-1;
+        const bool no_back=p.returning||p.motion.closing;
         for(int turn:{side,-side,2*side,-2*side,3*side,-3*side}){
+            if(no_back&&std::abs(turn)>2)continue;
             const int d=(dir+turn+8)%8;
             const auto v=heading(d,sn,cs);
             if(polite_step(p,index,v)&&room_to_step(p,v,0.8f))return (buttons&~move)|DIR_BUTTONS[d];
@@ -4034,7 +4300,7 @@ class Bot final : public gdl::ReplayBot {
     // On steep stairs the grid can pick a floor under the treads. Use
     // consecutive footsteps as evidence of support, even after the leader
     // stops. Only join from the same height and keep the lookahead short.
-    bool follow_slope(Player& p,const Trail& route,uint32_t& out) {
+    bool follow_slope(Player& p,const Trail& route,uint32_t& out,bool ascent=false) {
         if(!use_nav||!nav.ready||p.deck||route.deck||p.waiting_for||
            frames<p.lane_retry||route.count<4)return false;
         unsigned at=0;
@@ -4068,7 +4334,7 @@ class Bot final : public gdl::ReplayBot {
             goal=q;
             if(std::hypot(q.x-start.x,q.z-start.z)>=2.2f)break;
         }
-        if(std::fabs(goal.y-start.y)<0.7f)return false;
+        if((ascent?goal.y-start.y:std::fabs(goal.y-start.y))<0.7f)return false;
         if(best>2.f)goal=start;
         return walk_trail(p,goal,out);
     }
@@ -4254,9 +4520,11 @@ class Bot final : public gdl::ReplayBot {
                 cone_score=score;cone_hit=&e;cone_id=e.id;cone_zone=zone;cone_gen=e.generator;cone_reach=reach;
             }
         };
-        if(!rally.pending&&!rally.id)return;
-        if(rally.pending||!rally.zone)for(const auto& e:enemies)consider(e,0,0);
-        if(rally.pending||rally.zone)for(const auto& point:boss_aim)consider(point,point.key,point.reach);
+        if(!rally.pending&&!rally.id&&rally.item_index<0)return;
+        if(rally.pending||rally.id){
+            if(rally.pending||!rally.zone)for(const auto& e:enemies)consider(e,0,0);
+            if(rally.pending||rally.zone)for(const auto& point:boss_aim)consider(point,point.key,point.reach);
+        }
         if(!hit&&rally.pending&&cone_hit){
             hit=cone_hit;rally.id=cone_id;rally.zone=cone_zone;rally.generator=cone_gen;ordered_reach=cone_reach;
         }
@@ -4357,7 +4625,8 @@ class Bot final : public gdl::ReplayBot {
                 p.focus=e.id;p.shot_zone=rally.zone;p.target=-7;
                 motion.order_rejoin=false;
                 out=turn_and_fire(p,e.x,e.z);
-                if((out&FIGHT)&&!combo_partner_ahead(p)&&p.rage>=60&&(big_foe(e)||e.generator>=0||rally.zone)&&can_team_turbo(self)){
+                const float turbo_reach=p.rage>=100.f?8.f:(!boss_level()?12.f:5.f);
+                if((out&FIGHT)&&!combo_partner_ahead(p)&&!turbo_near_barrel(p)&&dc<=turbo_reach&&p.rage>=60&&(big_foe(e)||e.generator>=0||rally.zone)&&can_team_turbo(self)){
                     p.turbo_until=int(frames)+30;out|=TURBO;
                 }
                 return true;
@@ -4606,12 +4875,12 @@ class Bot final : public gdl::ReplayBot {
     static constexpr float reach_walk=16.f;
     static constexpr unsigned reach_rebuild=300;
     static constexpr uint64_t reach_share=3000;      // per tick, of the search budget
-    struct Verdict {unsigned built=0;Cell at=0;bool ok=false;float x=0,y=0,z=0;};
+    struct Verdict {unsigned built=0;Cell at=0;bool ok=false;float x=0,y=0,z=0,radius=0;};
     struct ReachMap {
         Cell origin=0;bool live=false,done=false;
         unsigned since=0,built=0;uint64_t ways=0;
         std::unordered_map<Cell,float> cost;         // finished
-        std::unordered_map<uint32_t,Verdict> melee,ranged;
+        std::unordered_map<uint64_t,Verdict> approaches;
         bool growing=false,stand_closed=false;      // the next one
         Cell grow_origin=0;unsigned grow_since=0;uint64_t grow_ways=0;
         std::unordered_map<Cell,float> grow;
@@ -4679,7 +4948,7 @@ class Bot final : public gdl::ReplayBot {
         if(!r.open.empty())return;
         r.cost.swap(r.grow);r.grow.clear();r.growing=false;
         r.origin=r.grow_origin;r.since=r.grow_since;r.ways=r.grow_ways;
-        r.live=r.done=true;r.built=++reach_built;r.melee.clear();r.ranged.clear();
+        r.live=r.done=true;r.built=++reach_built;r.approaches.clear();
     }
     // Walking cost from the human to a cell of this floor near (x, y, z), or -1.
     float reach_cost(const ReachMap& r,float x,float y,float z,int spread=1,Cell* at=nullptr) const {
@@ -4702,13 +4971,17 @@ class Bot final : public gdl::ReplayBot {
     }
     // Can a hero of the squad fight this monster from the squad's floor?
     // Unknown while the map still grows: no, unless the hero is already in reach.
-    const Verdict& reach_foe(ReachMap& r,const Enemy& e,bool melee){
-        auto& v=(melee?r.melee:r.ranged)[e.id];
+    const Verdict& reach_foe(ReachMap& r,const Enemy& e,bool melee,const gdl::bestiary::Plan& weapon){
+        // A bomber, an archer and a melee fighter can see the same monster
+        // across a gap but need different ground to fight it from.
+        const float reach=melee?0.f:weapon.shoots?weapon.strike:tactics.ranged_reach;
+        uint32_t bits;std::memcpy(&bits,&reach,sizeof bits);
+        auto& v=r.approaches[(uint64_t(bits)<<32)|e.id];
         const Cell at=cell_of(e.x,e.z,e.y);
-        if(v.built==r.built&&v.at==at)return v;
+        if(v.built==r.built&&v.at==at&&v.radius==e.r)return v;
         v={};
         if(!r.done)return v;                         // asked again next decision
-        v.built=r.built;v.at=at;
+        v.built=r.built;v.at=at;v.radius=e.r;
         const float ground=ground_under(e.x,e.y,e.z);
         // The floor cell to walk to: the monster's own, or one beside it.
         Cell stand=0;
@@ -4721,7 +4994,7 @@ class Bot final : public gdl::ReplayBot {
         }
         if(melee)return v;
         // A spot within range with a clear line: the nearest few by walk, then by distance.
-        const float range=tactics.ranged_reach+std::clamp(e.r,0.f,1.5f)-0.25f;   // to its body
+        const float range=reach+std::clamp(e.r,0.f,1.5f)-0.25f;   // to its body
         const int n=int(std::ceil(range/cell)),cx=int(std::floor(e.x/cell)),cz=int(std::floor(e.z/cell));
         struct Spot {float rank,x,y,z;};
         std::vector<Spot> spots;
@@ -4736,8 +5009,12 @@ class Bot final : public gdl::ReplayBot {
                 if(it!=r.cost.end())spots.push_back({it->second+0.5f*d,x,f,z});
             }
         }
-        std::sort(spots.begin(),spots.end(),[](const Spot& a,const Spot& b){return a.rank<b.rank;});
-        for(size_t i=0;i<std::min<size_t>(spots.size(),6);++i){
+        const size_t probes=std::min<size_t>(spots.size(),6);
+        std::partial_sort(spots.begin(),spots.begin()+probes,spots.end(),[](const Spot& a,const Spot& b){
+            if(a.rank!=b.rank)return a.rank<b.rank;
+            return a.x!=b.x?a.x<b.x:a.z!=b.z?a.z<b.z:a.y<b.y;
+        });
+        for(size_t i=0;i<probes;++i){
             const auto& s=spots[i];
             if(wall_between(s.x,s.y,s.z,e.x,e.y,e.z))continue;
             v.ok=true;v.x=s.x;v.y=s.y;v.z=s.z;break;
@@ -4812,6 +5089,7 @@ class Bot final : public gdl::ReplayBot {
     }
     // A pool slot's creature is gone; the one that takes its place is not "unreachable" because of it.
     void forget_foe(uint32_t id){
+        for(auto& p:pl)if(p.motion.spot.foe==id)p.motion.spot={};
         for(auto& m:minds){
             if(!m.lost.empty())m.lost.erase(id);
             m.brain.forget(id);
@@ -4865,6 +5143,7 @@ class Bot final : public gdl::ReplayBot {
     void forget_level(){
         scout_map.reset();sighted.clear();lit.clear();survey_at=0;
         for(auto& r:squad_floor)r=ReachMap{};
+        for(auto& r:resumes)r=RouteResume{};
         for(unsigned i=0;i<4;++i){minds[i]=Mind{};pl[i].roving=false;}
     }
     // The exit, or a key nearby while a locked door needs one.
@@ -4884,10 +5163,16 @@ class Bot final : public gdl::ReplayBot {
     // The leader's camera (their own pane in split screen) sees about 40 units
     // up the screen, 20 to either side and 13 down. A hero
     // waiting beyond that is lost from sight.
-    void keep_in_view(std::vector<gdl::companion::Place>& places,const Trail::Point& leader,unsigned seat) const {
+    // Nor does anybody squeeze past the leader on a stair or in a passage for a look round.
+    void keep_in_view(std::vector<gdl::companion::Place>& places,const Player& p,const Trail::Point& leader,unsigned seat) const {
         const float yaw=GuestView{ram,ram_bytes}.yaw(int(seat)),sn=std::sin(yaw),cs=std::cos(yaw);
         size_t kept=0;
+        const float ax=leader.x-p.x,az=leader.z-p.z,gap=std::hypot(ax,az);
+        const bool plugged=gap>0.5f&&std::fabs(leader.y-p.y)<5.f&&
+            shoulder_width(leader.x,leader.y,leader.z,{az/gap,-ax/gap})<1.5f&&
+            shoulder_width(leader.x,leader.y,leader.z,{-az/gap,ax/gap})<1.5f;
         for(auto place:places){
+            if(plugged&&(place.at.x-leader.x)*ax+(place.at.z-leader.z)*az>-gap)continue;      // on the leader's far side
             const float x=place.at.x-leader.x,z=place.at.z-leader.z;
             const float up=-x*sn-z*cs,side=std::fabs(x*cs-z*sn);
             const float beyond=std::max({up-40.f,-13.f-up,side-20.f});
@@ -4903,7 +5188,8 @@ class Bot final : public gdl::ReplayBot {
     // Fill the View, ask the Brain and watch the walk it asked for. True
     // while this hero acts on its own, away from the escort code.
     bool think(Player& p,unsigned index,const Trail::Point& leader,float leader_hp,bool distress,
-               const Support& team,const Trail& route,Heading travel,const char* busy){
+               const Support& team,const Trail& route,Heading travel,const char* busy,
+               const gdl::bestiary::Form* form,const gdl::bestiary::Plan& weapon,bool melee,float fuse_range){
         using gdl::companion::Goal;
         using gdl::companion::Vec;
         auto& m=minds[index];
@@ -4939,7 +5225,8 @@ class Bot final : public gdl::ReplayBot {
         if(frames>=m.next){
             m.next=next_think(frames,index);
             view.frame=frames;view.seat=index;
-            view.hero_class=int(r32(self+8)&7);view.melee=melee_seat(index,view.hero_class);
+            view.hero_class=int(r32(self+8)&7);view.melee=melee;
+            view.form_reach=form?weapon.strike:0.f;
             view.self={p.x,p.y,p.z};view.health=p.hp;
             view.leader={leader.x,leader.y,leader.z};view.leader_health=leader_hp;view.leader_seat=p.anchor;
             view.leader_visible=std::fabs(leader.y-p.y)<3.f&&!wall_between(p.x,p.y,p.z,leader.x,leader.y,leader.z);
@@ -4977,16 +5264,23 @@ class Bot final : public gdl::ReplayBot {
                 foe.life=std::max(0.f,target_life(e.id,0));foe.spawner=e.generator>=0;foe.victim=e.victim;
                 const bool locked=behind_door(p.x,p.y,p.z,e.x,e.z);
                 foe.visible=d<32.f&&!locked&&!wall_between(p.x,p.y,p.z,e.x,e.y,e.z);
+                // Cover the leader against a runner with a fuse, but only
+                // when we can already shoot it without going to meet it.
+                if(e.fuse&&(!foe.visible||fuse_range<=0.f||d-foe.radius>fuse_range||std::fabs(e.y-p.y)>8.f))continue;
                 const auto it=m.lost.find(e.id);
                 foe.reachable=!locked&&(it==m.lost.end()||frames>=it->second);
                 // Decided before committing: a monster across a moat or a wall is no
                 // prey, however near it looks, unless it can be shot from our floor.
                 if(foe.reachable&&floor){
-                    const float hit=view.melee?tactics.melee_reach+e.r:tactics.ranged_reach;
+                    const float hit=(form?weapon.strike:melee?tactics.melee_reach:tactics.ranged_reach)+foe.radius;
                     const bool in_reach=foe.visible&&d<=hit&&std::fabs(e.y-p.y)<2.f;
-                    foe.reachable=in_reach||(on_floor>=0.f&&reach_foe(*floor,e,view.melee).ok);
+                    foe.reachable=in_reach||(on_floor>=0.f&&reach_foe(*floor,e,melee,weapon).ok);
                 }
                 if(foe.visible&&d<14.f){scout_map.saw_foe(frames,e.id,foe.at,foe.spawner);sighted.insert(e.id);}
+                if(form&&awake&&!foe.spawner&&!e.critter&&foe.reachable){
+                    const auto target=form_target(p,index,weapon,e,d-foe.radius,std::hypot(e.x-leader.x,e.z-leader.z));
+                    foe.preference=gdl::bestiary::taste(*form,weapon,target,p.hp<tactics.eat_health);
+                }
                 if(awake)view.foes.push_back(foe);      // only these can be fought
             }
             // Cached inside, and one full search a frame for the whole squad.
@@ -4995,7 +5289,7 @@ class Bot final : public gdl::ReplayBot {
             if(!search_spent())scout_map.propose(view,item?&at:nullptr,2.f,
                 [this](const Vec& from,const Vec& to,Vec& landed,float& cost){return scout_step(from,to,landed,cost);},m.places);
             view.places=m.places;
-            keep_in_view(view.places,leader,unsigned(p.anchor));
+            keep_in_view(view.places,p,leader,unsigned(p.anchor));
             const auto next=m.brain.decide(view);
             const auto& old=m.intent;
             // Called home in the middle of a chase by a leader who is standing
@@ -5029,6 +5323,7 @@ class Bot final : public gdl::ReplayBot {
     }
     bool companion_decide(Player &p,unsigned index,uint32_t &out) {
         const Tactics &k=tactics;
+        p.motion.crossing=false;
         const uint32_t item_base=r32(G_ITEMS);
         // Secret choices store their actual class in the player record and
         // alter egos add eight to it. A picker index is never a class ID.
@@ -5050,9 +5345,9 @@ class Bot final : public gdl::ReplayBot {
         }
         // The nearest human, and an exit a human already stands on.
         int exit_wait=-1,exit_owner=-1;float hx=0,hy=0,hz=0,hd=1e9f,hfx=0,hfz=0;
-        // Formation slots 2.5 to 4 units out: a group, not a crowd (companion_brain.h).
+        // Formation slots 4 to 5.5 units out: give the player breathing room (companion_brain.h).
         // Brain off: the escort distances of before.
-        const float leash=std::min(brain_on?4.2f:5.2f,k.leash);
+        const float leash=std::min(brain_on?5.0f:5.2f,k.leash);
         constexpr float limit=7.4f;
         // A stable assignment bonus prevents two equally close heroes swapping escorts each tick.
         float best_anchor=1e9f,human_hp=1e9f;int anchor=-1;
@@ -5100,11 +5395,22 @@ class Bot final : public gdl::ReplayBot {
         p.anchor=anchor;
         if(post){
             if(held_exit(index)==exit_wait){out=0;return true;}
-            p.returning=p.motion.tight=true;
             const auto& approach=trails[anchor];
-            if(std::fabs(post->y-p.y)>1.5f&&follow_slope(p,approach,out))return true;
-            if(frames<p.motion.rejoin_until&&rejoin_trail(p,approach,out))return true;
-            p.target=-3;p.tx=post->x;p.tz=post->z;p.goal_y=post->y;return false;
+            if(approach.pad>=0&&frames-approach.pad_frame<240&&p.transport_attempt<approach.pad_frame&&
+               (!p.deck||p.deck!=approach.deck)){
+                if(const auto* pad=find_item(approach.pad);pad&&pad->cls==11&&
+                   std::fabs(p.y-pad->y)<3.f&&std::hypot(p.x-pad->x,p.z-pad->z)<22.f){
+                    p.waiting_for=0;p.target=-8;p.tx=pad->x;p.tz=pad->z;p.goal_y=pad->y;
+                    if(std::hypot(p.x-p.tx,p.z-p.tz)<0.65f){p.path.clear();p.dir=-1;p.edge_frames=p.edge_total=0;out=0;return true;}
+                    return false;
+                }
+            }
+            if(!p.deck&&!p.waiting_for&&!deck_at(post->x,post->y,post->z)){
+                p.returning=p.motion.tight=true;
+                if(std::fabs(post->y-p.y)>1.5f&&follow_slope(p,approach,out))return true;
+                if(frames<p.motion.rejoin_until&&rejoin_trail(p,approach,out))return true;
+                p.target=-3;p.tx=post->x;p.tz=post->z;p.goal_y=post->y;return false;
+            }
         }
         const bool have_human=hd<1e8f;
         if(!have_human){
@@ -5296,16 +5602,25 @@ class Bot final : public gdl::ReplayBot {
         const bool independent=!rally.left&&use_nav&&nav.ready&&
             !p.deck&&!p.waiting_for&&__builtin_popcount(companion_mask)>1;
         const bool free_roam=independent&&boss_aim.empty();
-        const bool nearby=gap<(free_roam?13.5f:formation_range)&&std::fabs(hy-p.y)<1.5f&&!riding&&
+        p.motion.crossing=brain_on&&use_nav&&nav.ready&&!riding&&!route.deck&&!p.deck&&
+            gap<(free_roam?13.5f:10.5f)&&std::fabs(hy-p.y)<1.5f&&!same_bank(p,hx,hy,hz);
+        const bool separated=p.motion.crossing&&frames>=p.motion.bridge_retry;
+        // Up or down one continuous stair is the same floor. The penalty for
+        // height would draw everybody in until they stood against the leader.
+        const float climb=std::fabs(hy-p.y);
+        const bool on_stair=brain_on&&climb>=1.5f&&climb<5.f&&climb<1.2f*gap&&gap<9.f&&!riding&&!p.deck&&!route.deck&&
+            use_nav&&nav.ready&&corridor(p,cell_of(p.x,p.z,p.y),hx,hz,cell_of(hx,hz,hy),false);
+        const bool nearby=!p.motion.crossing&&gap<(free_roam?13.5f:formation_range)&&(climb<1.5f||on_stair)&&!riding&&
             (!use_nav||!nav.ready||!wall_between(p.x,p.y,p.z,hx,hy,hz));
         if(nearby)hd=gap;
         const auto group=!riding?neighbours(p,index):Neighbours{};
         const bool spread=group.peers;
-        const float stop=free_roam?(brain_on?3.5f:6.2f):
+        const float extra=bulk(index);       // a golem keeps further out than a hero
+        const float stop=free_roam?(brain_on?4.6f:6.2f)+0.6f*extra:
             std::max(body_spacing(index,unsigned(anchor))+(spread?1.5f:0.9f),leash-0.2f);
         // Once the party stops or a local fight starts, hold useful ground.
         // Return to travelling spacing when the encounter is over.
-        if(free_roam&&nearby&&frames>=p.motion.fighting_until){
+        if(nearby&&frames>=p.motion.fighting_until){
             for(const auto& e:enemies){
                 if(e.generator>=0)break;
                 if(!e.critter&&std::fabs(e.y-p.y)<3.f&&
@@ -5328,7 +5643,7 @@ class Bot final : public gdl::ReplayBot {
         // Measure progress down the lane. A wing can be abreast of the
         // player but still outside the usual radial stop distance.
         int lane=travelling&&spread?travel_side(index,group.peers,forward):0;
-        float offset=lane*(rally.left?2.85f:brain_on?3.4f:6.2f);
+        float offset=lane*(rally.left?2.85f:brain_on?4.2f+0.5f*extra:6.2f);
         bool stagger=false;
         if(free_roam&&travelling&&spread&&gap<14.f&&edge_leader<0){
             if(route.width_sample!=samples){
@@ -5337,7 +5652,7 @@ class Bot final : public gdl::ReplayBot {
                 route.width_sample=samples;
             }
             // Never farther out than the wings in the open.
-            const float wide=brain_on?3.4f:6.2f;
+            const float wide=brain_on?4.2f+0.5f*extra:6.2f;
             const float left=std::min(route.left_room,wide),right=std::min(route.right_room,wide);
             // Shift the whole formation into the open space. Put the
             // middle hero a few paces further back when the wings fold in.
@@ -5367,22 +5682,22 @@ class Bot final : public gdl::ReplayBot {
         if(!crowded)p.motion.crowded_since=0;
         else if(!p.motion.crowded_since)p.motion.crowded_since=frames;
         if(!stagger)p.motion.lane_peers=0;
-        const bool wing=free_roam&&nearby&&travelling&&spread&&std::fabs(across)>(brain_on?2.6f:4.2f)&&gap<(brain_on?7.f:8.8f);
-        float resume=std::max(stop+1.2f,leash+1.0f);
+        const bool wing=free_roam&&nearby&&travelling&&spread&&std::fabs(across)>(brain_on?3.2f:4.2f)&&gap<(brain_on?8.0f:8.8f);
+        float resume=std::max(stop+(brain_on?1.4f:1.2f),leash+(brain_on?1.2f:1.0f));
         if(free_roam){
-            resume=brain_on?(wing?5.6f:5.0f):wing?8.8f:7.5f;
-            if(settled_party&&!advancing)resume=brain_on?(fighting?7.5f:5.6f):fighting?9.5f:9.0f;
+            resume=brain_on?(wing?6.6f:6.0f):wing?8.8f:7.5f;
+            if(settled_party&&!advancing)resume=brain_on?(fighting?8.0f:6.6f):fighting?9.5f:9.0f;
         }
         if(!nearby||!group.peers||frames-route.last_step<6)p.motion.spread_since=0;
         if(stagger&&nearby&&along>0.f&&!fighting){
-            const float back=brain_on?(lane?2.4f:4.4f):lane?3.4f:6.4f;
+            const float back=brain_on?(lane?3.2f:5.0f):lane?3.4f:6.4f;
             if(along>back+1.5f||std::fabs(offset-across)>2.2f)p.motion.closing=true;
             else if(along<=back)p.motion.closing=false;
-            resume=brain_on?6.4f:8.8f;
+            resume=brain_on?7.0f:8.8f;
         }else if(settled_party&&!advancing&&nearby&&gap<=resume){p.motion.closing=false;p.returning=false;}
         else if(wing&&along<3.0f)p.motion.closing=false;
         // The leader walks away: set off now, not once the gap has opened.
-        else if(brain_on&&advancing&&gap>std::max(3.f,stop-1.f)+(fighting?1.4f:0.f))p.motion.closing=true;
+        else if(brain_on&&advancing&&gap>std::max(4.0f,stop-0.6f)+(fighting?1.4f:0.f))p.motion.closing=true;
         else if(!nearby||gap>resume||(wing&&along>5.0f))p.motion.closing=true;
         else if(gap<=stop)p.motion.closing=false;
         // Try an open lane before taking a shortcut along the player's
@@ -5398,7 +5713,7 @@ class Bot final : public gdl::ReplayBot {
             const Cell here=cell_of(p.x,p.z,p.y);
             float tried=-1.f;
             for(float reach:{stagger&&!brain_on?2.4f:5.5f,stagger?2.4f:5.5f}){
-                const float back=std::max(along-reach,lane?1.5f:rally.left?0.8f:3.2f);
+                const float back=std::max(along-reach,lane?(brain_on?2.6f:1.5f):rally.left?0.8f:(brain_on?4.0f:3.2f));
                 if(back==tried)break;
                 tried=back;
                 for(float scale:{1.f,0.65f}){
@@ -5489,8 +5804,8 @@ class Bot final : public gdl::ReplayBot {
             // Facing can alternate on every attack. Orient the formation by
             // several actual footsteps, even when the leader fires backwards.
             if(spread||!nearby||p.motion.tight||rally.left||!nav.ready||!use_nav||!travelling)return;
-            const float side=((index&1)?1.f:-1.f)*std::max(brain_on?2.6f:3.2f,contact+1.4f);
-            const float back=brain_on?(melee?2.6f:3.2f):melee?3.8f:5.0f;
+            const float side=((index&1)?1.f:-1.f)*std::max(brain_on?3.5f:3.2f,contact+1.4f);
+            const float back=brain_on?(melee?3.6f:4.2f):melee?3.8f:5.0f;
             const float x=hx-(back*tx+side*tz)/travel,z=hz+(side*tx-back*tz)/travel;
             // Fold into single file if the slot would take us backwards,
             // off the floor, through a teammate's loot or across a wall.
@@ -5553,7 +5868,16 @@ class Bot final : public gdl::ReplayBot {
         const char* busy=!brain_on||!nav.ready||!use_nav?"off":rally.left?"orders":
             aboard(p)||aboard(pl[anchor])||route.deck?"lift":edge?"screen edge":
             player_state(anchor)!=PS_PLAY?"exit":nullptr;
-        const bool roving=think(p,index,{hx,hy,hz},human_hp,distress,team,route,forward,busy);
+        enum { Warrior, Valkyrie, Wizard, Archer, Dwarf, Knight, Sorceress, Jester };
+        const float reach=by_plan?plan.strike:melee?k.melee_reach:archetype==Archer?
+            std::max(k.ranged_reach,std::min(k.engage,k.ranged_reach+1.5f)):k.ranged_reach;
+        // Every hero throws or shoots at what is out of arm's reach, and the game aims
+        // the shot up to thirty units far and ten up or down (CreatureInCone).
+        const float fire=form?reach:melee?k.engage:k.engage+3.5f;
+        const bool level_only=form&&!(by_plan&&plan.shoots);      // a body that only strikes reaches nobody on a balcony
+        const float fuse_range=level_only?0.f:fire+4.5f;
+        const bool roving=think(p,index,{hx,hy,hz},human_hp,distress,team,route,forward,busy,
+                                by_plan?form:nullptr,plan,melee,fuse_range);
         if(roving){
             // From here on the hero's own surroundings count, not the player's,
             // so every distance to the leader below measures zero.
@@ -5595,6 +5919,18 @@ class Bot final : public gdl::ReplayBot {
                 motion.detour_until=frames+150;motion.trail_since=0;
                 p.path.clear();p.replan_in=0;
             }
+            // The same ramp can be walked on or under. When the leader's
+            // line stalls, try a recent ascent by a teammate already ahead.
+            if(brain_on&&!defending&&hy>p.y+2.f&&!route.deck&&boss_aim.empty()&&
+               (stalled>=18||frames<motion.detour_until)&&frames>=motion.escape_until){
+                for(unsigned j=0;j<4;++j){
+                    if(j==index||!is_comp(j)||pl[j].anchor!=anchor||player_state(j)!=PS_PLAY||
+                       frames-trails[j].last_step>90||pl[j].deck||pl[j].waiting_for)continue;
+                    const auto& mate=rider_pos[j];
+                    if(mate.y<p.y+1.5f||std::hypot(mate.x-hx,mate.z-hz)+2.f>gap)continue;
+                    if(follow_slope(p,trails[j],out,true))return true;
+                }
+            }
             if(frames<motion.detour_until&&!defending){
                 // Prefer a demonstrated climb over a path under the stairs.
                 if(std::fabs(hy-p.y)>3.f&&follow_slope(p,route,out))return true;
@@ -5629,7 +5965,20 @@ class Bot final : public gdl::ReplayBot {
         }
         // With the decision layer on, give way in a boss fight too: the human
         // dodges about the arena and must never run into a team-mate.
-        if(!edge&&nearby&&gap<3.55f&&use_nav&&nav.ready&&!p.deck&&!p.waiting_for&&
+        // Skip preempting distress rescue or active close combat unless nearly touching.
+        bool close_combat=false;
+        if(!distress&&gap>=contact+0.6f){
+            const float close_r=std::max(k.melee_reach,by_plan&&!plan.shoots?plan.strike:0.f)+1.5f;
+            for(const auto& e:enemies){
+                if(e.generator>=0)break;
+                if(!e.critter&&std::fabs(e.y-p.y)<3.f&&
+                   std::hypot(e.x-p.x,e.z-p.z)<close_r+e.r&&can_target(p,e)){
+                    close_combat=true;break;
+                }
+            }
+        }
+        if(!edge&&nearby&&gap<(brain_on?4.5f:3.55f)+0.5f*extra&&(!(distress||close_combat)||gap<contact+0.6f)&&
+           use_nav&&nav.ready&&!p.deck&&!p.waiting_for&&
            (boss_aim.empty()||brain_on)&&player_state(anchor)==PS_PLAY){
             const int dir=yield_to_player(p,index,route,hfx,hfz,contact);
             if(dir>=0){hold_position();p.returning=motion.closing=false;out=DIR_BUTTONS[dir];return true;}
@@ -5770,7 +6119,7 @@ class Bot final : public gdl::ReplayBot {
         if(firing_line)hd=std::hypot(hx-p.x,hz-p.z);
         if(hd>(free_roam&&nearby?resume:limit)||(int(frames)<p.disengage_until&&hd>leash))p.returning=true;
         // Use horizontal spacing on slopes while still separating storeys.
-        const float settled=spread?std::max(5.4f,stop):std::max(5.0f,contact+0.8f);
+        const float settled=spread?std::max(brain_on?5.8f:5.4f,stop):std::max(brain_on?5.0f:5.0f,contact+0.8f);
         if((nearby&&!p.motion.closing)||((hd<=limit||nearby)&&std::fabs(hy-p.y)<1.5f&&gap<=settled))p.returning=false;
         // Read the leader's recent travel, not their facing (they may be
         // firing backwards). Leave a fight early if the gap is opening.
@@ -5781,7 +6130,8 @@ class Bot final : public gdl::ReplayBot {
         }
         // The Brain ends a walk back at 7 units on foot. Stopping short of that
         // would keep the hero in between: neither home nor free to leave again.
-        if(minds[index].homing&&(!nearby||gap>std::min(resume,minds[index].walk>gap+0.1f?5.8f:6.8f)))
+        const float home_gap=std::min(resume,minds[index].walk>gap+0.1f?6.4f:7.2f);
+        if((separated&&!roving&&!firing_line)||(minds[index].homing&&(!nearby||gap>home_gap)))
             p.returning=p.motion.closing=true;
         if(riding){
             p.returning=false;
@@ -5802,7 +6152,7 @@ class Bot final : public gdl::ReplayBot {
             // Closing on us across the deck (both carried alike keep their distance).
             const bool closing_in=hd<p.motion.ride_gap-0.03f;
             p.motion.ride_gap=hd;
-            if(brain_on&&closing_in&&hd<std::max(2.2f,contact+1.2f)&&!getting_up(index)){
+            if(brain_on&&closing_in&&hd<std::max(3.0f,contact+1.6f)&&!getting_up(index)){
                 const int dir=stick_for(p.x-hx,p.z-hz);
                 const float yaw=steering_yaw(),sn=std::sin(yaw),cs=std::cos(yaw);
                 for(int turn:{0,1,-1,2,-2}){
@@ -5822,8 +6172,9 @@ class Bot final : public gdl::ReplayBot {
         // a human who stands and fires aims with the same stick.
         const auto human=roving?rider_pos[anchor]:Trail::Point{hx,hy,hz};
         const float human_gap=roving?gap:hd;
-        const bool give_way=!roving||frames<p.motion.aside_until||(gap<contact+0.5f&&!firing(unsigned(anchor)));
-        if(brain_on&&give_way&&!riding&&human_gap<3.f&&std::fabs(human.y-p.y)<1.5f&&!getting_up(index)&&
+        const bool give_way=frames<p.motion.aside_until||
+            (roving?(gap<contact+1.2f&&!firing(unsigned(anchor))):(!firing(unsigned(anchor))||human_gap<contact+0.5f));
+        if(brain_on&&give_way&&!riding&&human_gap<3.6f&&std::fabs(human.y-p.y)<1.5f&&!getting_up(index)&&
            (frames<p.motion.aside_until||frames-route.last_step>=15)){
             const uint32_t push=(drive[anchor]?pl[anchor].held:human_stick[anchor])&(UP|DOWN|LEFT|RIGHT);
             int pd=0;
@@ -5833,7 +6184,7 @@ class Bot final : public gdl::ReplayBot {
                 const auto v=heading(pd,std::sin(eye),std::cos(eye));const float vl=std::max(0.01f,std::hypot(v.x,v.z));
                 const float fx=v.x/vl,fz=v.z/vl,ax=p.x-human.x,az=p.z-human.z;
                 const float ahead=ax*fx+az*fz,across=ax*fz-az*fx;
-                if((ahead>0.2f||human_gap<0.4f)&&std::fabs(across)<std::max(1.7f,contact+0.4f)){
+                if((ahead>0.2f||human_gap<0.4f)&&std::fabs(across)<std::max(2.1f,contact+0.7f)){
                     if(frames>=p.motion.aside_until)p.motion.aside_until=frames+30;
                     const float side=std::fabs(across)>0.05f?(across>0?1.f:-1.f):(index&1)?1.f:-1.f;
                     // Straight across can brush past the human's shoulder or be shut by scenery:
@@ -5857,21 +6208,28 @@ class Bot final : public gdl::ReplayBot {
         // runs back through the party. Also give the human personal space when
         // stopped, even for a single companion.
         const bool squeezed=travelling&&!advancing&&group.nearest<0.55f;
-        const bool crowding_human=!roving&&contact>0.f&&!fighting&&nearby&&!p.returning&&!riding&&frames-route.last_step>=10&&
-            gap<std::max(first_person(anchor)?3.8f:3.2f,contact+1.1f)&&use_nav&&nav.ready;
+        // Monsters about but none this one can get at: that is no reason to stand against the human's side.
+        if(p.focus||p.motion.closing)p.motion.foe_at=frames;
+        const bool in_combat=frames<p.motion.fighting_until&&(!brain_on||frames-p.motion.foe_at<30||frames-route.last_step<30);
+        const bool crowding_human=!roving&&contact>0.f&&!in_combat&&nearby&&!p.returning&&!riding&&!advancing&&
+            frames-route.last_step>=(brain_on?4u:10u)&&
+            (gap<std::max(brain_on?(first_person(anchor)?4.6f:3.8f):(first_person(anchor)?3.8f:3.2f),contact+(brain_on?1.4f:1.1f))+extra||
+             hides_player(index,anchor,p.x-hx,p.z-hz))&&
+            use_nav&&nav.ready;
         if(!roving&&!fighting&&nearby&&!p.returning&&!riding&&!p.motion.tight&&!getting_up(index)&&frames-route.last_step>=10&&use_nav&&nav.ready){
             const int dir=leave_view(p,index,group,hx,hz);
             if(dir>=0){hold_position();out=DIR_BUTTONS[dir];return true;}
         }else p.motion.view_since=0;
         if(((free_roam&&!roving&&!fighting&&nearby&&group.peers&&!p.returning&&(frames-route.last_step>=10||squeezed))||crowding_human)&&
            !getting_up(index)){
-            const int dir=make_room(p,index,group,hx,hy,hz,resume-0.1f);
+            int dir=crowding_human?slip_past(p,index,group,hx,hz,resume-0.1f):-1;
+            if(dir<0)dir=make_room(p,index,group,hx,hy,hz,resume-0.1f);
             if(dir>=0){hold_position();out=DIR_BUTTONS[dir];return true;}
         }
         // A stopped leader plus a front-line ally can fill a whole corridor.
         // Let the second rank cover them while they fight. Never anchor here
         // if the human is leaving, out of sight or calling the party back.
-        const bool second_rank=!riding&&!roving&&gap>stop&&gap<(p.motion.covering?9.2f:8.4f)&&std::fabs(hy-p.y)<1.5f&&
+        const bool second_rank=!separated&&!riding&&!roving&&gap>stop&&gap<(p.motion.covering?9.2f:8.4f)&&std::fabs(hy-p.y)<1.5f&&
             frames-route.last_step>=8&&hero_in_lane(p,index,hx-p.x,hz-p.z,gap)&&
             (!use_nav||!nav.ready||!wall_between(p.x,p.y,p.z,hx,hy,hz));
         p.motion.covering=second_rank;
@@ -5947,9 +6305,6 @@ class Bot final : public gdl::ReplayBot {
             // Threats: monsters near the human (or on the companion), bosses, generators of the group's area.
         const Enemy *tgt=nullptr;float tgt_score=1e9f,tgt_d=1e9f;int crowd=0;
         bool clear=false,ready_shot=false,tgt_apart=false;
-        enum { Warrior, Valkyrie, Wizard, Archer, Dwarf, Knight, Sorceress, Jester };
-        const float reach=by_plan?plan.strike:melee?k.melee_reach:archetype==Archer?
-            std::max(k.ranged_reach,std::min(k.engage,k.ranged_reach+1.5f)):k.ranged_reach;
         const bool covering=second_rank||rear_guard||distress||team_strike||(team.searching&&!roving);
         const bool guarding=archetype==Knight&&hd<=leash&&!roving;
         // Keep the best clear shot in each direction. This lets a Wizard aim into
@@ -5958,17 +6313,13 @@ class Bot final : public gdl::ReplayBot {
         std::array<Pack,8> packs{};
         const bool seek_pack=!distress&&!by_plan&&(archetype==Wizard||archetype==Dwarf||bomber);
         const bool danger_to_heroes=by_plan&&plan.shoots&&shots_hurt_heroes();
-        // Every hero throws or shoots at what is out of arm's reach, and the game aims
-        // the shot up to thirty units far and ten up or down (CreatureInCone).
-        const float fire=form?reach:melee?k.engage:k.engage+3.5f;
-        const bool level_only=form&&!(by_plan&&plan.shoots);      // a body that only strikes reaches nobody on a balcony
         for(const auto &e:enemies) {
             if(!can_target(p,e))continue;
             const bool storey=std::fabs(e.y-p.y)>3.f;
             if(resting_target(p,e)||(storey&&(level_only||std::fabs(e.y-p.y)>8.f)))continue;
             const float radius=e.generator>=0?1.f:e.r;
             // Who carries a fuse is everybody's first target, from as far off as may be, and nobody goes to meet it.
-            const float far_shot=e.fuse&&!level_only?fire+4.5f:fire;
+            const float far_shot=e.fuse&&!level_only?fuse_range:fire;
             const float radius_limit=std::max({6.f,k.engage,reach,far_shot})+radius;
             // Nothing to gain at a locked door: whatever is behind it is out of reach.
             if(brain_on&&!shut.empty()&&behind_door(p.x,p.y,p.z,e.x,e.z))continue;
@@ -5985,7 +6336,7 @@ class Bot final : public gdl::ReplayBot {
             // Not to be fought from the squad's floor (across a moat, behind a fence,
             // up on a balcony): no chase, however near it looks. Only a shot from here.
             const bool apart=storey||(brain_on&&(dc>reach||!visible)&&p.anchor>=0&&p.anchor<4&&squad_floor[p.anchor].live&&
-               !reach_foe(squad_floor[p.anchor],e,melee).ok);
+               !reach_foe(squad_floor[p.anchor],e,melee,plan).ok);
             if(apart&&(!shot||level_only))continue;
             // Called home (LT): fight from the slot, chase only what goes for the leader.
             if(brain_on&&(minds[index].recalled||frames<minds[index].home_until)&&dc>reach&&e.victim!=anchor)continue;
@@ -6190,7 +6541,7 @@ class Bot final : public gdl::ReplayBot {
             // Dodge incoming melee/charge lunges (actions 0x0C..0x1B) aimed at us.
             if(!blast&&!riding&&!distress&&clear&&tgt->generator<0&&tgt->victim==int(index)&&
                tgt->action>=0x0Cu&&tgt->action<=0x1Bu&&tgt_d<2.8f&&frames>=p.volley_until&&
-               (!melee||p.hp<k.eat_health||plan.duty==gdl::bestiary::Duty::Skirmisher)){
+               (!melee||p.hp<k.eat_health||plan.nimble)&&!plan.stubborn){
                 const float side=((hx-p.x)*ez-(hz-p.z)*ex)>=0.f?-1.f:1.f;
                 if(evade(0.45f,side)||evade(0.45f,-side))return true;
             }
@@ -6247,6 +6598,14 @@ class Bot final : public gdl::ReplayBot {
                 if(!riding&&barrel_draws_fire(p,tgt->x,tgt->z)&&round_barrel(p,index,*tgt,hx,hz,limit+reach)){
                     ++cstats[index].blocked_shots;return false;
                 }
+                const bool obstructed=by_plan&&plan.blast>0.f?lob_obstructed(p,index,*tgt):
+                    shot_obstructed(p,tgt->x,tgt->z,melee&&tgt_d<=reach);
+                if(obstructed&&!riding&&!defending&&!tgt_apart&&!withdrawing&&!leaving_us&&!hurt&&!distress&&
+                   (!melee||melee_throw)&&line_up_shot(p,index,*tgt,plan,fire,by_plan?plan.least:k.keep_away,limit)){
+                    ++cstats[index].blocked_shots;
+                    if(by_plan)gdl::bestiary::hurry_until[index]=game_time()+gdl::bestiary::hurry_time;
+                    return false;
+                }
                 if(p.evade_steps){p.evade_steps=0;p.volley_until=frames+volley_ticks;}
                 p.path.clear();p.dir=-1;p.edge_frames=0;p.edge_total=0;p.px=p.x;p.pz=p.z;
                 const float alignment=last_focus==tgt->id&&(p.held&FIGHT)?0.80f:0.86f;
@@ -6257,8 +6616,7 @@ class Bot final : public gdl::ReplayBot {
                     out=DIR_BUTTONS[aim];
                     return true;
                 }
-                if(by_plan&&plan.blast>0.f?lob_obstructed(p,index,*tgt):
-                   shot_obstructed(p,tgt->x,tgt->z,melee&&tgt_d<=reach)) {   // a chest, a potion, a barrel: step to the side
+                if(obstructed) {   // No clear position on the map: try a short sidestep
                     ++cstats[index].blocked_shots;
                     if(riding)return hold_position();
                     const float side=(index&1)?1.f:-1.f;
@@ -6292,7 +6650,7 @@ class Bot final : public gdl::ReplayBot {
                 p.target=-4;p.tx=tgt->x;p.tz=tgt->z;p.goal_y=tgt->y;
                 if(by_plan)gdl::bestiary::hurry_until[index]=game_time()+gdl::bestiary::hurry_time;
                 if(close_only && brain_on && p.anchor>=0 && p.anchor<4 && squad_floor[p.anchor].live) {
-                    const auto& stand=reach_foe(squad_floor[p.anchor],*tgt,true);
+                    const auto& stand=reach_foe(squad_floor[p.anchor],*tgt,true,plan);
                     if(stand.ok) {
                         p.tx=stand.x;p.tz=stand.z;p.goal_y=stand.y;
                         return false;
@@ -6312,12 +6670,13 @@ class Bot final : public gdl::ReplayBot {
             const auto& in=minds[index].intent;
             if(frames<minds[index].stand_until)return hold_position();
             if(const auto* prey=chases(in)?find_enemy(in.target):nullptr){
+                if(prey->fuse)return hold_position(); // The shot closed. Never turn it into a chase.
                 p.focus=prey->id;p.target=-4;p.tx=prey->x;p.tz=prey->z;
                 if(by_plan)gdl::bestiary::hurry_until[index]=game_time()+gdl::bestiary::hurry_time;
                 p.goal_y=ground_under(prey->x,prey->y,prey->z);
                 // Off the squad's floor: shoot from the spot that has a clear line.
                 if(p.anchor>=0&&p.anchor<4&&squad_floor[p.anchor].live){
-                    const auto& v=reach_foe(squad_floor[p.anchor],*prey,melee);
+                    const auto& v=reach_foe(squad_floor[p.anchor],*prey,melee,plan);
                     if(v.ok&&(std::fabs(v.x-prey->x)>0.5f||std::fabs(v.z-prey->z)>0.5f)){p.tx=v.x;p.tz=v.z;p.goal_y=v.y;}
                 }
                 return false;
@@ -6421,6 +6780,10 @@ class Bot final : public gdl::ReplayBot {
                 p.regroup_since=0;
                 p.motion.escape_until=0;
                 return out;
+            }
+            if(p.target==-3&&p.motion.crossing&&frames<p.motion.bridge_retry){
+                p.regroup_since=p.motion.escape_until=0;
+                return 0;
             }
             if(p.target==-3&&p.returning&&p.anchor>=0){
                 const auto& leader=rider_pos[p.anchor];
@@ -6557,6 +6920,12 @@ class Bot final : public gdl::ReplayBot {
             }else if(!planned) {
                 p.deferrals=0;
                 if(is_comp(index)){
+                    if(p.target==-3&&p.motion.crossing){
+                        p.motion.bridge_retry=frames+30;
+                        p.returning=p.motion.closing=false;
+                        p.path.clear();p.dir=-1;
+                        return 0;
+                    }
                     if(const uint32_t step=leave_notch(p,here))return step;
                     if(p.pickup>=0)p.avoid[p.pickup]=int(frames)+90;
                     if(p.roving){
@@ -6581,7 +6950,11 @@ class Bot final : public gdl::ReplayBot {
             if(planned&&p.roving&&p.unreachable&&!p.path.empty()){
                 const Cell end=p.path.back();
                 const float short_by=std::hypot((cell_x(end)+0.5f)*cell-p.tx,(cell_z(end)+0.5f)*cell-p.tz);
-                if(short_by>(p.target==-4?tactics.melee_reach+1.f:1.5f)){
+                const auto* rform=gdl::bestiary::active_form(index);
+                const bool rranged=rform?(form_tactics?form_plan(index,*rform).shoots:rform->specialist()):
+                    !melee_class(int(r32(G_PLAYERS+PLAYER_STRIDE*index+0x08)&7));
+                const float short_limit=p.target==-4?(rranged?tactics.ranged_reach:tactics.melee_reach+1.f):1.5f;
+                if(short_by>short_limit){
                     rove_failed(index,true);p.path.clear();p.dir=-1;
                     return 0;
                 }
@@ -6976,7 +7349,9 @@ class Bot final : public gdl::ReplayBot {
                 p.boss_focus=p.boss_until=p.transport_attempt=p.retry_focus=p.shot_zone=0;
                 p.turbo_until=p.dir=-1;p.edge_frames=p.edge_total=p.replan_in=0;
                 p.lane_since=p.lane_retry=p.regroup_since=p.deck=p.waiting_for=p.blocked_focus=0;
-                p.returning=false;p.disengage_until=0;p.target=-2;p.avoid.clear();p.path.clear();
+                p.deferrals=p.shut_at=p.stuck_since=p.wedged=0;
+                p.deferred=p.unreachable=p.returning=false;
+                p.disengage_until=0;p.target=-2;p.avoid.clear();p.path.clear();
                 p.volleys.clear();p.guide.clear();
             }
             for(auto& rt:rescue_track)rt.reset(false);
@@ -7146,16 +7521,19 @@ class Bot final : public gdl::ReplayBot {
                 auto& m=minds[i];m.lost.clear();m.places.clear();m.intent={};m.brain.reset();
                 m.next=m.walk_at=0;m.walk=0;m.homing=p.roving=false;
                 // On a rescue, guard the landing for a moment instead of
-                // immediately running back to the abandoned hunt.
+                // immediately running back to the abandoned hunt. If the recall was cancelled
+                // before arriving, release the 30s cooldown so the hero is not stranded.
                 if(recall_arrived[i])m.home_until=std::max(m.home_until,frames+60);
+                else { rescue_track[i].cooldown_until=0; landing_retry[i]=std::max(landing_retry[i],frames+30); }
                 recall_arrived[i]=false;
             }
             rescue_was_active[i]=tp_now;
             if(brain_on&&is_comp(i)&&state==GS_PLAY&&p.state==PS_PLAY&&!tp_now)unstick(p,i);
             p.held=decide(p,i,state);
             if(is_comp(i)&&state==GS_PLAY&&p.state==PS_PLAY){
-                if(!tp_now&&brain_on&&use_nav&&nav.ready)p.held=keep_off_humans(p,i,p.held);
-                if(!tp_now)p.held=wield(p,i,p.held);
+                const bool on_exit_hold=!p.held&&held_exit(i)>=0;
+                if(!tp_now&&!on_exit_hold&&brain_on&&use_nav&&nav.ready)p.held=keep_off_humans(p,i,p.held);
+                if(!tp_now&&!on_exit_hold)p.held=wield(p,i,p.held);
                 if(!tp_now&&strikes_barrel(p,p.held))p.held&=~FIGHT;
                 if(!tp_now)p.held=commit_step(p,p.held);
                 if(tp_now){p.held=0;p.stick_x=p.stick_y=0;p.motion.vel={};}
@@ -7223,7 +7601,7 @@ public:
         // No frames are observed while the whole squad is disabled. The
         // next recruitment may be on a different visit to the same level.
         if(on&&!companion_mask){last_state=~0u;last_frame=~0u;}
-        if(on!=drive[slot])trails[slot]={};
+        if(on!=drive[slot]){trails[slot]={};resumes[slot]=RouteResume{};}
         if(on&&!drive[slot]){pl[slot]=Player{};cstats[slot]=CStats{};minds[slot]=Mind{};rescue_track[slot].reset(false);rescue_was_active[slot]=recall_arrived[slot]=false;landing_retry[slot]=0;}
         if(!on){pl[slot].held=0;join_wanted&=~(1u<<slot);rescue_track[slot].reset(false);rescue_was_active[slot]=false;}
         if(want_class[slot]!=cls){
@@ -7570,10 +7948,13 @@ CompanionOrders::Aim companion_aim(const uint8_t* ram,size_t bytes,unsigned seat
     const GuestView view{ram,bytes};
     const auto a=G_PLAYERS+PLAYER_STRIDE*seat;
     // Explicit stick / D-pad aim takes precedence over the game's last
-    // attack angle. With a neutral stick use native auto-aim.
+    // attack angle. With a neutral stick use native auto-aim (or first-person look yaw).
+    const bool fp_on=(((gdl::fp::active.load(std::memory_order_acquire)&
+                        gdl::fp::requested.load(std::memory_order_relaxed))>>seat)&1u)!=0u;
+    const float base_yaw=fp_on?gdl::fp::views[seat].yaw.load(std::memory_order_relaxed):view.yaw(int(seat));
     const float angle=code<CompanionOrders::aim?
-        std::atan2(view.rf(a+0x28),view.rf(a+0x30))+view.rf(a+0x890):
-        view.yaw(int(seat))+(code-CompanionOrders::aim)*CompanionOrders::step;
+        (fp_on?base_yaw+3.14159265f:std::atan2(view.rf(a+0x28),view.rf(a+0x30))+view.rf(a+0x890)):
+        base_yaw+(code-CompanionOrders::aim)*CompanionOrders::step;
     return {view.rf(a+P_POS),view.rf(a+P_POS+4),view.rf(a+P_POS+8),
             std::sin(angle),std::cos(angle),view.r32(G_LEVEL),true};
 }

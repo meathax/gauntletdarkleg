@@ -25,6 +25,8 @@ struct AudioEnhanceOptions {
     enum class Music : uint8_t { Original, Enhanced };
     enum class Voice : uint8_t { Original, Enhanced };
     enum class Ducking : uint8_t { Off, On };
+    // The board's effects (the mix without music and voices): fuller body, rebuilt top octave, a little room.
+    enum class Effects : uint8_t { Original, Enhanced };
     Resampler resampler = Resampler::Standard;
     Dynamics dynamics = Dynamics::Full;
     Spatial spatial = Spatial::Stereo;
@@ -32,7 +34,11 @@ struct AudioEnhanceOptions {
     Music music = Music::Original;
     Voice voice = Voice::Original;
     Ducking ducking = Ducking::Off;
-    bool stems() const { return music != Music::Original || voice != Voice::Original; }
+    Effects effects = Effects::Original;
+    // The effects can only be told apart from the rest once both stems run, so they ask for them too.
+    bool wants_music_stem() const { return music != Music::Original || effects != Effects::Original; }
+    bool wants_voice_stem() const { return voice != Voice::Original || effects != Effects::Original; }
+    bool stems() const { return wants_music_stem() || wants_voice_stem(); }
     bool active() const {
         return resampler != Resampler::Standard || dynamics != Dynamics::Full || spatial != Spatial::Stereo || reverb != Reverb::Off ||
                stems();
@@ -43,7 +49,7 @@ struct AudioEnhanceOptions {
     static AudioEnhanceOptions from_settings(const std::string &resampler, const std::string &dynamics,
                                              const std::string &spatial, const std::string &reverb,
                                              const std::string &music = "original", const std::string &voice = "original",
-                                             const std::string &ducking = "off");
+                                             const std::string &ducking = "off", const std::string &effects = "original");
     uint64_t pack() const;
     static AudioEnhanceOptions unpack(uint64_t);
 };
@@ -66,6 +72,8 @@ struct AudioEnhanceStats {
     uint64_t input_frames = 0, output_frames = 0, limited_frames = 0;
     double process_seconds = 0;       // wall time spent in process()
     float peak_out = 0;
+    // Music remaster (audio_remaster.h): blocks played from the disk's recording, and how the position was found.
+    uint64_t music_blocks = 0, music_replaced = 0, music_searches = 0, music_locks = 0, music_losses = 0;
 };
 
 // The process-wide values one block reads (voice/narrator play counters from dcs_stems.h and the realm room). The
@@ -109,6 +117,7 @@ public:
     unsigned latency_frames() const;  // added delay at the output rate
     const AudioEnhanceOptions &options() const;
     AudioEnhanceStats stats() const;
+    bool wait_background(double seconds) const;   // tools and tests: until the music remaster has nothing left to do
     void reset();
 private:
     struct Impl;

@@ -411,6 +411,12 @@ public:
     // (scene_hero.inl hero_advance). Holds for every render() until the next call; the frames must outlive those.
     struct LookAhead { const gdl::scene::SceneFrame* next[2] = {}; float clock = 0.0f; };
     void set_look_ahead(const LookAhead& ahead);
+    // The character select stage (runtime/select3d): the new models it shows or may be asked for next, most wanted first,
+    // and how many loaded ones to keep (0: no stage). They are loaded by the coming render() calls in the background.
+    struct HeroChoice { unsigned cls = 0, colour = 0; };
+    void set_hero_stage(std::vector<HeroChoice> wanted, unsigned keep);
+    // After render(): the hero of this player slot was left out, his new model is still on its way.
+    bool hero_waiting(unsigned slot, unsigned cls, unsigned colour) const;
     const RenderStats& stats() const;
     unsigned sample_count() const;
     // Ray-traced lighting: whether it can run on this renderer (constructed with a level > 0 on a capable device), the

@@ -19,18 +19,27 @@ struct RenderSettings {             // the Enhancements the hero renderer follow
     int environment_lighting = 0;
     int geometry_detail = 0;
     int anisotropy = 1;
+    int character_models = 1;       // 0 the arcade heroes, 1 the new ones
+    bool hd_textures = false;       // redrawn textures: read while the renderer prepares them, so a change needs a new one
     bool operator==(const RenderSettings& o) const {   // (the UI side builds as C++17)
         return character_shading == o.character_shading && material_model == o.material_model && pbr_texture_detail == o.pbr_texture_detail &&
-               environment_lighting == o.environment_lighting && geometry_detail == o.geometry_detail && anisotropy == o.anisotropy;
+               environment_lighting == o.environment_lighting && geometry_detail == o.geometry_detail && anisotropy == o.anisotropy &&
+               character_models == o.character_models && hd_textures == o.hd_textures;
     }
 };
 
 struct Request {
     uint64_t serial = 0;
     double time = 0;                 // host clock of the UI frame (seconds)
+    bool prepare = false;            // the select screen may come next: get the renderer ready, draw nothing
     std::string disk;                // the player's disk image
     uint32_t pic_w = 0, pic_h = 0;   // display pixels of the arcade picture (4:3, or stretched)
-    struct Column { int cls = -1, colour = 0, level = 0; ColumnPose pose; };
+    struct Column {
+        int cls = -1, colour = 0, level = 0;
+        std::string skin;            // a secret code character's own model (hero_files), "": the class
+        bool choosing = false;       // the cursor may still move: the classes beside it are loaded ahead
+        ColumnPose pose;
+    };
     Column columns[4];
     RenderSettings settings;
 };
@@ -40,13 +49,15 @@ struct Status {
     double rendered_at = 0;          // host clock
     bool ready = false;              // the band texture exists and shows the columns below
     uint32_t width = 0, height = 0;  // band texture size (display pixels)
-    int shown_class[4] = {-1, -1, -1, -1};   // per column: the class drawn (-1 none / failed)
+    int shown_class[4] = {-1, -1, -1, -1};   // per column: the class drawn (-1 none, still loading or failed)
+    int character_models = -1;       // active model mode of the band (-1 none yet, 0 arcade, 1 enhanced)
+    bool built = false;              // the renderer exists: heroes follow within moments
     std::string error;
     double gpu_ms = 0;               // scene renderer GPU time of the newest finished frame
 };
 
 // The band of picture rows the heroes are drawn in (game rows, y down).
-inline constexpr float kBandTop = 40.0f, kBandBottom = 310.0f;
+inline constexpr float kBandTop = 8.0f, kBandBottom = 312.0f;
 
 void publish_request(const Request& request);      // UI thread
 bool take_request(Request& out);                    // presenter thread: the newest request (false: none since last)

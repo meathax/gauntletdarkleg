@@ -276,7 +276,11 @@ private:
     bool flush_shadow_journal(bool force);
     bool drain_shadow_blocks(bool wait_for_all);
     void drop_shadows(const char* reason);
-    void after_restore(){if(!is_shadow_&&(journaling_||!shadows_.empty()||!shadow_workers_.empty())){drop_shadows(nullptr);roles_pending_=!pending_roles_.empty();}}
+    void after_restore(){if(!is_shadow_&&(journaling_||!shadows_.empty()||!shadow_workers_.empty())){drop_shadows(nullptr);roles_pending_=!pending_roles_.empty();}stem_tracker_.reset();host_filter_.reset();}
+    bool stem_clone_point()const noexcept;
+    // Follows the host's commands on the primary (which sound class holds which voice), so shadows can start at any time.
+    // Not board state, never archived: after a restore the owners are unknown until the next plays.
+    DcsStemFilter stem_tracker_=DcsStemFilter::tracker();
     DcsCommandFilter host_filter_;  // host sound overhaul only; not board state, never archived
     // Cached static proof only: the core still checks IRQ/trace/loop state,
     // and the board still bounds every interval before timer/mailbox events.

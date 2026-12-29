@@ -140,7 +140,17 @@ uint64_t IdeController::sampled_disk_identity(){
     sampled_identity_=crc;sampled_identity_valid_=true;
     if(!cache_key.empty()){
         char value[17];std::snprintf(value,sizeof value,"%016llx",static_cast<unsigned long long>(crc));
-        std::ofstream out(cache_file,std::ios::binary|std::ios::trunc);out<<cache_key<<char(10)<<value<<char(10);
+        auto tmp=cache_file;
+        tmp+="."+std::to_string(std::chrono::high_resolution_clock::now().time_since_epoch().count())+".tmp";
+        std::error_code ec;
+        {
+            std::ofstream out(tmp,std::ios::binary|std::ios::trunc);
+            out<<cache_key<<char(10)<<value<<char(10);
+            out.flush();out.close();
+            if(!out){std::filesystem::remove(tmp,ec);return crc;}
+        }
+        std::filesystem::rename(tmp,cache_file,ec);
+        if(ec)std::filesystem::remove(tmp,ec);
     }
     return crc;
 }
@@ -262,7 +272,8 @@ void IdeController::save_overlay(const std::filesystem::path& path){
     const auto absolute=std::filesystem::absolute(path);
     if(background){
         auto failed=std::make_shared<std::atomic<bool>>(false);
-        SaveWriter::get().submit("overlay:"+absolute.string(),[absolute,header,records=std::move(records),failed]{
+        const auto abs_u8=absolute.u8string();
+        SaveWriter::get().submit("overlay:"+std::string(abs_u8.begin(),abs_u8.end()),[absolute,header,records=std::move(records),failed]{
             try{write_overlay_file(absolute,header,records);}
             catch(...){failed->store(true,std::memory_order_relaxed);throw;}
         });

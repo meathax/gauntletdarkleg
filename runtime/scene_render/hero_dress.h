@@ -4,7 +4,7 @@
 // is made of, which of its triangles are still drawn, and new geometry (hair and fur cards, trims, whole bodies) that hangs
 // on the pack's vertices. The solver knows nothing of it. A compute pass places the new vertices after the pack's own.
 #include "hero_carry.h"
-#include "hero_drape.h"
+#include "hero_support.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -39,7 +39,7 @@ struct DressFigure {
     float middle[3];               // it turns about this
     uint16_t uv[2], node[4];
     uint8_t weight[4];
-    uint32_t reserved;
+    uint32_t reserved;             // file padding, ignored
 };
 static_assert(sizeof(DressFigure) == 48);
 struct DressPart {
@@ -97,6 +97,8 @@ struct Dress {
     std::vector<DressFigure> figure;           // instead of `bind`
     DrapeData drape;                           // its movers
     bool own = false;
+    uint32_t tip_joint = ~0u, fuse_joint = ~0u;  // of a figure of its own: what carries the light of its staff and of its bomb
+    float tip[3] = {}, fuse[3] = {};           // and where, in the figure's own pose
     std::vector<HeroTexture> maps;             // none, or albedo, normal, surface
 
     // `vertices`, `indices`: of the pack it was made for.
@@ -112,6 +114,13 @@ struct Dress {
         }
         if (h[2] > 1u << 20 || h[3] > 1u << 23 || h[4] > indices || !h[5] || h[5] > 64 || (h[6] != 0 && h[6] != 3) || h[3] % 3 || h[4] % 3 || h[7] > 1) return damaged(file);
         own = h[7] == 1;
+        if (own && h[8]) {                                          // where its light sits: tip of the staff, fuse of the bomb
+            int16_t at[6];
+            std::memcpy(at, h + 9, sizeof at);
+            tip_joint = (h[8] & 255u) - 1u;
+            fuse_joint = (h[8] >> 8 & 255u) - 1u;
+            for (int k = 0; k < 3; ++k) { tip[k] = at[k] / 2048.f; fuse[k] = at[3 + k] / 2048.f; }
+        }
         size_t at = 64;
         const auto take = [&](auto& out, size_t n) {
             using T = typename std::remove_reference_t<decltype(out)>::value_type;
@@ -148,7 +157,10 @@ struct Dress {
             drape.carrier = n[4];
             drape.hips = {more[1], more[2], more[3]};
             if (!(more[0] >= 0 && more[0] < 200) || n[4] >= ensemble::joints || !take(drape.particles, n[0]) || !take(drape.links, n[1]) || !take(drape.folds, n[2]) || !take(drape.capsules, n[3]) || !drape.valid()) return damaged(file);
-            for (const DressFigure& f : figure) for (int k = 0; k < 4; ++k) if (f.weight[k] && f.node[k] >= ensemble::joints + drape.particles.size()) return damaged(file);
+            drape.prepare_panels();
+            for (const DressFigure& f : figure)
+                for (int k = 0; k < 4; ++k)
+                    if (f.weight[k] && f.node[k] >= ensemble::joints + drape.particles.size()) return damaged(file);
         }
         for (const DressPart& p : parts) {
             const size_t n = p.stream ? index.size() : kept.size();
@@ -172,6 +184,7 @@ struct DressConstants {
     uint32_t count, spell;
     float clock, wind;                         // seconds, strength of the flutter
     float gust[3], unit;                       // direction in the world; size of a unit there
+    float ground, contactDepth, lift; uint32_t held;
 };
 
 // Writes the new vertices (scene_renderer.cpp Vertex, 44 bytes) from DressBind, CarryFixed and the pack's finished vertices.
@@ -228,6 +241,7 @@ cbuffer Dress : register(b0) {
     float4 bone[120];
     uint count, spell; float clock, wind;
     float3 gust; float unit;
+    float ground, contactDepth, lift; uint held;
 };
 ByteAddressBuffer binds : register(t0);
 ByteAddressBuffer model : register(t1);
@@ -280,13 +294,61 @@ void CSDress(uint3 id : SV_DispatchThreadID) {
     result.Store4(at + 16u, uint4(uv.y, 0u, 0u, asuint(n.x)));
     result.Store3(at + 32u, uint3(asuint(n.yz), 0u));
 }
+// Dwarf loose-surface contacts. The CPU seats the rigid weapon first.
+// Resolve only the residual skin/cloth overlap after simulation, using the
+// same direction for a whole patch so adjacent points don't split around
+// the shaft. Keep in sync with the native replay in dwf_contact.py.
+float3 rotateDress(float4 q, float3 v) {
+    return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
+}
+float3 dressOrigin(uint off) {
+    return asfloat(uint3(model.Load(off+12u),model.Load(off+28u),model.Load(off+44u)));
+}
+float3 fromHaft(float3 p) {
+    float z = clamp(p.z,-.11,1.12);
+    return p - float3(1.291-.128*z,1.32+.017*z,z);
+}
+float3 seatDwarf(float3 p, uint j, float bindY) {
+    float weight = j == 27u ? smoothstep(1.45,1.53,bindY) : 1.0;
+    if (j == 27u && weight > 0.0) j = 25u;
+    if (j != 10u && j != 25u && j != 30u && j < 40u) return p;
+    const uint off = 33u * 64u;
+    float4 tool = asfloat(model.Load4(off+48u));
+    float4 inv = float4(-tool.xyz,tool.w);
+    float3 origin = dressOrigin(off);
+    float3 local = rotateDress(inv,(p-origin)/unit);
+    float3 d = fromHaft(local), delta = 0.0;
+    bool skirt = j >= 40u && j < 256u;
+    bool cuff = j == 25u;
+    float reach = cuff ? .51 : (skirt ? .46 : .39);
+    if (dot(d,d) < reach*reach) {
+        // Rows 40..255 are the skirt. The beard starts at 256.
+        uint joint = j >= 256u ? 31u : (j >= 40u ? 30u : j);
+        float3 hint = joint == 25u ? float3(1.23,1.76,.15) :
+                      joint == 10u ? float3(-1.23,1.76,.15) :
+                      joint == 31u ? float3(0,2.53,.64) :
+                      skirt ? float3(.35,1.21,.705) : float3(0,1.46,.05);
+        float3 centre = rotateDress(asfloat(model.Load4(joint*64u+48u)),hint)
+                      + (dressOrigin(joint*64u)-origin)/unit;
+        float3 side = fromHaft(rotateDress(inv,centre));
+        side /= max(length(side),1e-7);
+        float t = 1.0-smoothstep(cuff ? .28 : (skirt ? .23 : .21),reach,length(d));
+        float radius = cuff ? .236 : (skirt ? .24 : .226);
+        float cap = cuff ? .32 : (skirt ? .285 : .225);
+        delta = side * (clamp(radius-dot(d,side),0.0,cap)*t);
+    }
+    float3 q = local + delta;
+    float3 gap = q - clamp(q,float3(.82,.99,1.21),float3(1.36,1.71,2.01));
+    delta += gap * (max(0.0,.17-length(gap))/max(length(gap),1e-7));
+    return p + rotateDress(tool,delta)*(unit*weight);
+}
 // A figure of its own: `binds` holds DressFigure, `model` its movers. The middle goes with the movers, the rest turns about it.
 [numthreads(64, 1, 1)]
 void CSFigure(uint3 id : SV_DispatchThreadID) {
     const uint i = id.x;
     if (i >= count) return;
     const uint4 a = binds.Load4(i * 48u), b = binds.Load4(i * 48u + 16u);
-    const uint3 c = binds.Load3(i * 48u + 32u);
+    const uint4 c = binds.Load4(i * 48u + 32u);
     const float2 f = snorm2(a.w);
     float3 n = float3(f, 1.0 - abs(f.x) - abs(f.y));
     if (n.z < 0.0) n.xy = (1.0 - abs(f.yx)) * float2(f.x >= 0.0 ? 1.0 : -1.0, f.y >= 0.0 ? 1.0 : -1.0);
@@ -309,6 +371,17 @@ void CSFigure(uint3 id : SV_DispatchThreadID) {
     o += 2.0 * cross(q.xyz, cross(q.xyz, o) + q.w * o);
     n += 2.0 * cross(q.xyz, cross(q.xyz, n) + q.w * n);
     p += o;
+    // Only the third-person Dwarf uses held joint 33.
+    if (held == 33u && unit > 0.0) p = seatDwarf(p, node.x, asfloat(a.y));
+    // A common lift preserves the silhouette and the grip. Ease the last
+    // thickness of soft geometry into the floor after skinning. Never
+    // flatten the striking end of a weapon or a planted staff.
+    p.y += lift;
+    if (contactDepth > 0.0 && node.x != held) {
+        const float h = p.y - ground;
+        if (h < contactDepth)
+            p.y = ground + contactDepth * contactDepth / (2.0 * contactDepth - h);
+    }
     const uint at = i * 44u;
     result.Store4(at, uint4(asuint(p), asuint(float(b.w & 65535u) / 65535.0)));
     result.Store4(at + 16u, uint4(asuint(float(b.w >> 16) / 65535.0), 0u, 0u, asuint(n.x)));

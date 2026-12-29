@@ -30,6 +30,7 @@ struct Foe {
     bool visible=false;        // clear line from this hero
     bool reachable=true;       // false while a recent route to it failed
     int victim=-1;             // seat it is after, -1 none
+    float preference=0;        // Bestiary weapon's target preference in world units
 };
 struct Mate {                  // another companion
     bool active=false;
@@ -49,6 +50,7 @@ struct View {
     unsigned frame=0,seat=0;
     int hero_class=0;          // 0 Warrior 1 Valkyrie 2 Wizard 3 Archer 4 Dwarf 5 Knight 6 Sorceress 7 Jester
     bool melee=true;
+    float form_reach=0;        // current weapon, including a loaded spread; zero for a hero
     Vec self; float health=0;
     Vec leader; float leader_health=0;
     int leader_seat=-1;        // seat of the human being followed, -1 unknown

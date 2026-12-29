@@ -2,9 +2,11 @@
 // Included in the generated raster TU after the pinned single-texel sampler.
 // Native/default mode calls the pinned function directly and never enters here.
 struct gdl_scanline_filter {
-    bool valid = false;
+    // Pixels sharing one footprint: 8-pixel screen columns, or the whole scanline where it cannot change.
+    static constexpr s32 none = -0x7fffffff, whole_line = none + 1;
+    s32 block = none;
     unsigned taps;
-    double step_s, step_t, project;
+    double step_s, step_t; // texels per tap
     s32 lod;
 };
 static rgbaint_t gdl_fetch_anisotropic(rasterizer_texture &texture,
@@ -22,9 +24,10 @@ static rgbaint_t gdl_fetch_anisotropic(rasterizer_texture &texture,
     if (!std::isfinite(s) || !std::isfinite(t) || !std::isfinite(w) ||
         (perspective && w <= 0)) return original();
     const double scale = perspective ? w : 4294967296.0;
-    // Each TMU has its own scanline cache. Even a Y-only W gradient
-    // depends on the current S/T, so reuse only for constant W or affine UVs.
-    if (!cache.valid) {
+    // Each TMU has its own scanline cache. With a W gradient the footprint drifts slowly along the line:
+    // evaluating it (two divisions, three square roots) for every pixel took a third of the software renderer's
+    // time on water and floors, so eight neighbours share one. Constant W and affine UVs need one per line.
+    if (cache.block != gdl_scanline_filter::whole_line && cache.block != (x >> 3)) {
         double sx, sy, tx, ty;
         if (perspective) {
 #if defined(__SSE2__)
@@ -50,21 +53,20 @@ static rgbaint_t gdl_fetch_anisotropic(rasterizer_texture &texture,
             tx = dtdx / scale; ty = dtdy / scale;
         }
         const auto footprint = gdl::graphics::anisotropic_footprint(sx, sy, tx, ty, maximum);
-        cache.valid = !perspective || (dwdx == 0 && dwdy == 0);
+        cache.block = !perspective || (dwdx == 0 && dwdy == 0) ? gdl_scanline_filter::whole_line : x >> 3;
         cache.taps = footprint.taps;
         if (cache.taps > 1) {
-            cache.step_s = footprint.axis_s * footprint.major * scale / cache.taps;
-            cache.step_t = footprint.axis_t * footprint.major * scale / cache.taps;
+            cache.step_s = footprint.axis_s * footprint.major / cache.taps;
+            cache.step_t = footprint.axis_t * footprint.major / cache.taps;
             cache.lod = fast_log2(footprint.minor, 0);
-            cache.project = 256.0 / scale;
         }
     }
     const unsigned taps = cache.taps;
     if (taps <= 1) return original();
-    const double step_s = cache.step_s, step_t = cache.step_t;
+    const double step_s = cache.step_s * scale, step_t = cache.step_t * scale;
     const double midpoint = (taps - 1) * 0.5;
     const s32 selected_lod = cache.lod;
-    const double coordinate_scale = cache.project;
+    const double coordinate_scale = 256.0 / scale;
     for (double endpoint : {-midpoint, midpoint}) {
         const double ss = (s + endpoint * step_s) * coordinate_scale;
         const double tt = (t + endpoint * step_t) * coordinate_scale;

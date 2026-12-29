@@ -10,11 +10,14 @@
     // One dress file, made ready by a loading thread. The geometry stays on the graphics card with its asset.
     struct DressStage {
         hero::Dress data;                   // parts and index lists; the rest is let go once it is in the buffer
+        hero::Clearance clearance;          // hand and weapon landmarks from the fitted figure
         std::vector<uint32_t> rider;        // the pack's vertex a new vertex hangs on; of a figure of its own: the joint
         Com<ID3D12Resource> upload,buffer;  // DressBind, DressLook, DressLook of the pack's vertices, both index lists
         uint64_t look=0,cage_look=0,index=0,bytes=0;
         unsigned count=0;                   // new vertices
         float low=0,high=0;                 // of the body in its bind pose
+        unsigned palm_joint=~0u;            // of the hand that holds a spell, on a figure of its own
+        hero::Vec palm{};                   // middle of that hand, in the figure's own pose
         std::array<std::shared_ptr<PreparedTexture>,3> maps;
         bool copied=false;
         uint32_t table=0;                   // t3..t6, 0: not installed in this level
@@ -40,10 +43,21 @@
         float clock=-1;
         float shadow[4][4]{};
         bool shaded=false;
+        uint64_t pose_gen=0;
+        bool for_hands=false;               // last built for the first-person view: no clearance, no ground
+        struct ShadowKey {
+            const DressStage* owner=nullptr;
+            uint64_t pose_gen=0;
+            bool item=false;
+            float mv[12]{};
+            float shadow[4][4]{};
+            bool operator==(const ShadowKey&) const = default;
+        } shadow_key;
+        bool shadow_valid=false;
     } dress_gpu[4];
     struct DressPipes {
-        Com<ID3DBlob> vs,ps,ps_rt,vs_shadow,ps_shadow;
-        std::array<Com<ID3D12PipelineState>,8> draw;             // 1 ray-traced frame, 2 no motion, 4 alpha to coverage
+        Com<ID3DBlob> vs,ps,ps_rt,vs_shadow,ps_shadow,view,view_rt;
+        std::array<Com<ID3D12PipelineState>,16> draw;            // 1 ray-traced frame, 2 no motion, 4 alpha to coverage, 8 first person's hands
         std::array<Com<ID3D12PipelineState>,2> shadow;           // 1 cut out
         bool ok=false;
     } dress_pipes;
@@ -99,13 +113,14 @@
         });
         return dress_library.ok;
     }
-    std::shared_ptr<DressStage> hero_dress_stage(std::filesystem::path path,const hero::Pack& pack){
+    std::shared_ptr<DressStage> hero_dress_stage(std::filesystem::path path,const hero::Pack& pack,unsigned cls){
         path.replace_extension(".gdd");
         std::error_code ec;
         if(!hero_dress_wanted()||!std::filesystem::is_regular_file(path,ec)||!hero_dress_library())return {};
         auto out=std::make_shared<DressStage>();
         auto& d=out->data;
         if(!d.read(path,pack.size(),pack.indices().size()))return {};
+        if(d.own)out->clearance.prepare(cls,pack.held,d.figure);
         for(const auto& p:d.parts)if(p.texture<3&&p.texture>=(pack.warrior?3u:1u)){
             std::fprintf(stderr,"scene renderer: %s names a picture the pack does not have\n",path.string().c_str());
             return {};
@@ -123,6 +138,21 @@
             if(node==pack.held)continue;
             const float y=d.look[i].rest[1]*(8.f/32767.f);
             out->low=std::min(out->low,y);out->high=std::max(out->high,y);
+        }
+        if(d.own&&pack.outfit&&!pack.outfit->spell.empty()){
+            // The spell hangs in the arcade's hand. The hand of a new figure may be a good way off.
+            const unsigned joint=pack.outfit->vertices[pack.outfit->spell.front()].bone;
+            std::array<std::vector<float>,3> at;
+            for(const auto& f:d.figure)for(int k=0;k<4;++k)
+                if(f.node[k]==joint&&f.weight[k]>200)for(int c=0;c<3;++c)at[c].push_back(f.place[c]);
+            if(at[0].size()>100){
+                float mid[3];
+                for(int c=0;c<3;++c){
+                    const auto [a,b]=std::minmax_element(at[c].begin(),at[c].end());
+                    mid[c]=.5f*(*a+*b);
+                }
+                out->palm={mid[0],mid[1],mid[2]};out->palm_joint=joint;
+            }
         }
         for(const auto& b:d.bind){
             const unsigned best=unsigned(std::max_element(b.weight,b.weight+4)-b.weight);
@@ -219,7 +249,7 @@
         const bool traced=kind&1,still=kind&2;
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
         d.pRootSignature=root.get();
-        const auto& ps=traced?dress_pipes.ps_rt:dress_pipes.ps;
+        const auto& ps=kind&8?(traced?dress_pipes.view_rt:dress_pipes.view):traced?dress_pipes.ps_rt:dress_pipes.ps;
         d.VS={dress_pipes.vs->GetBufferPointer(),dress_pipes.vs->GetBufferSize()};
         d.PS={ps->GetBufferPointer(),ps->GetBufferSize()};
         d.BlendState.IndependentBlendEnable=TRUE;
@@ -247,11 +277,13 @@
             const std::string text=hero_dress_text();
             if(text.empty()){std::fprintf(stderr,"scene renderer: the hero shader does not fit the scene shader\n");return;}
             auto& p=dress_pipes;
-            struct Job {Com<ID3DBlob>* out;const char *entry,*target;};
+            const std::string hands=hero_view_shader(text);
+            struct Job {Com<ID3DBlob>* out;const char *entry,*target;const std::string* text=nullptr;};
             const Job jobs[]={{&p.ps,"PSHero","ps_5_0"},{&p.ps_rt,"PSHeroRT","ps_5_0"},{&p.vs,"VSHero","vs_5_0"},
-                              {&p.vs_shadow,"VSHeroShadow","vs_5_0"},{&p.ps_shadow,"PSHeroShadow","ps_5_0"}};
-            gdl::pso::parallel_for(std::size(jobs),[&](size_t k){*jobs[k].out=hero_dress_compile(text,jobs[k].entry,jobs[k].target);});
-            for(const auto& j:jobs)if(!*j.out)return;
+                              {&p.vs_shadow,"VSHeroShadow","vs_5_0"},{&p.ps_shadow,"PSHeroShadow","ps_5_0"},
+                              {&p.view,"PSHero","ps_5_0",&hands},{&p.view_rt,"PSHeroRT","ps_5_0",&hands}};
+            gdl::pso::parallel_for(std::size(jobs),[&](size_t k){*jobs[k].out=hero_dress_compile(jobs[k].text?*jobs[k].text:text,jobs[k].entry,jobs[k].target);});
+            for(const auto& j:jobs)if(!*j.out&&!j.text)return;      // without the hands' own shader the old arms are drawn
             dress_compute=std::make_unique<hero::HeroDressGpu>(device.get(),opt.shader_cache_dir);
             if(!dress_compute->ok())return;
             for(unsigned k=0;k<2;++k){
@@ -288,6 +320,7 @@
             hero_dress_pipe(0);hero_dress_pipe(1);
             if(opt.msaa>1){hero_dress_pipe(4);hero_dress_pipe(5);}
             p.ok=true;
+            hero_view_init();
         }catch(const std::exception& e){std::fprintf(stderr,"scene renderer: detailed heroes not available: %s\n",e.what());}
     }
     D3D12_CPU_DESCRIPTOR_HANDLE hero_dress_shadow_target(unsigned layer)const{
@@ -344,10 +377,11 @@
     }
 
     // ---- a picture
-    // The new vertices follow the pack's own, which hero_build_vertices has just placed.
-    void hero_dress_build(const HeroInstance& h,HeroGpu& g){
+    // Prepare dress buffers, constants, and movers ahead of batched UAV barriers (hero_advance).
+    // Returns the output vertex buffer when dress compute needs to run, or nullptr otherwise.
+    ID3D12Resource* hero_dress_prepare(const HeroInstance& h,HeroGpu& g){
         const auto* d=hero_dressed(h);
-        if(!d||!d->count)return;
+        if(!d||!d->count)return nullptr;
         const size_t slot=&h-heroes.data();
         auto& s=dress_gpu[slot];
         if(s.capacity<d->count){
@@ -378,23 +412,44 @@
         const hero::Vec dir=speed>.01f?s.flow*(1.f/speed):hero::Vec{0,0,1};
         cb.gust[0]=dir.x;cb.gust[1]=dir.y;cb.gust[2]=dir.z;
         const uint64_t at=(uint64_t(ctx_index)*4+slot)*hero::HeroDressGpu::kCbStride;
-        std::memcpy(dress_constants_p+at,&cb,sizeof cb);
-        auto fixed=g.fixed->GetGPUVirtualAddress();
+        s.for_hands=d->data.own&&h.arm_mask;
         if(d->data.own){
             if(s.drape_owner!=d){s.drape.forget();s.drape_owner=d;}
-            s.drape.move(d->data.drape,pose,scale,dt,outside*(1.f/scale),h.baseY,herophys::g_on.load(std::memory_order_relaxed));
+            const bool have_clear=!h.arm_mask&&h.carry.has_cleared&&h.carry.clear_owner==d;
+            hero::ensemble::Rig adjusted;
+            const hero::ensemble::Rig* use_pose=&pose;
+            if(have_clear){
+                use_pose=&h.carry.cleared;
+                cb.lift=h.carry.clear_lift;
+            }else if(!h.arm_mask){
+                adjusted=pose;
+                cb.lift=d->clearance.apply(adjusted,d->data.drape,scale,h.baseY);
+                use_pose=&adjusted;
+            }
+            s.drape.move(d->data.drape,*use_pose,scale,dt,outside*(1.f/scale),h.baseY-cb.lift,herophys::g_on.load(std::memory_order_relaxed));
             const uint64_t to=(uint64_t(ctx_index)*4+slot)*kDressMovers*sizeof(hero::Mover);
-            s.drape.write(d->data.drape,scale,reinterpret_cast<hero::Mover*>(dress_movers_p+to));
-            fixed=dress_movers->GetGPUVirtualAddress()+to;
+            auto* movers=reinterpret_cast<hero::Mover*>(dress_movers_p+to);
+            s.drape.write(d->data.drape,scale,movers);
+            if(!h.arm_mask&&std::isfinite(h.baseY)){
+                cb.ground=h.baseY;cb.contactDepth=.004f*scale;
+                cb.held=d->clearance.support.item;
+            }
         }
-        auto* out=s.vertices[g.now].get();
-        const auto open=transition(out,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        cmd->ResourceBarrier(1,&open);
+        std::memcpy(dress_constants_p+at,&cb,sizeof cb);
+        return s.vertices[g.now].get();
+    }
+    void hero_dress_dispatch(const HeroInstance& h,HeroGpu& g){
+        const auto* d=hero_dressed(h);
+        if(!d||!d->count)return;
+        const size_t slot=&h-heroes.data();
+        auto& s=dress_gpu[slot];
+        const uint64_t at=(uint64_t(ctx_index)*4+slot)*hero::HeroDressGpu::kCbStride;
+        const auto fixed=d->data.own
+            ?dress_movers->GetGPUVirtualAddress()+(uint64_t(ctx_index)*4+slot)*kDressMovers*sizeof(hero::Mover)
+            :g.fixed->GetGPUVirtualAddress();
         dress_compute->run(cmd.get(),dress_constants->GetGPUVirtualAddress()+at,d->buffer->GetGPUVirtualAddress(),fixed,
-                           g.vertices[g.now]->GetGPUVirtualAddress(),out->GetGPUVirtualAddress(),d->count,d->data.own);
+                           g.vertices[g.now]->GetGPUVirtualAddress(),s.vertices[g.now]->GetGPUVirtualAddress(),d->count,d->data.own);
         bound_pso=nullptr;
-        const auto close=transition(out,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
-        cmd->ResourceBarrier(1,&close);
     }
     // Binds the vertices of a part: 0 the pack's own, 1 the new ones.
     void hero_dress_bind(const HeroInstance& h,const DressStage& d,unsigned stream,bool moved,bool arms){
@@ -432,13 +487,15 @@
     // Every hero's shadow on himself, for the camera of this view (the key light keeps its place beside the camera).
     void hero_dress_shadows(const SceneFrame& f){
         dress_gamma=opt.gamma&&f.state.gamma[0]>0?f.state.gamma[0]:1.f;
-        bool any=false;
+        bool render_slice[4]{};
+        DressGpu::ShadowKey keys[4]{};
+        bool any_render=false;
         for(size_t i=0;i<4;++i){
             auto& s=dress_gpu[i];
             s.shaded=false;
             const auto& h=heroes[i];
-            const auto* d=h.ready&&h.solved()&&!h.arm_mask?hero_dressed(h):nullptr;
-            if(!d)continue;
+            const auto* d=h.ready&&h.solved()&&!h.arm_mask?hero_dressed(h):nullptr;     // the hands of the first person have a map of their own
+            if(!d){s.shadow_valid=false;continue;}
             const auto& a=*h.asset;
             const auto& hips=h.carry.shown[a.warrior?16:a.outfit->anchors[0].bone];
             const float scale=std::max(h.shown().scale,1.e-6f),tall=(d->high-d->low)*scale;
@@ -451,8 +508,9 @@
             const float* l=f.state.light_vec;
             const hero::Vec L=hero::unit({-.66f-.42f*l[0],.72f-.42f*l[1],-.54f-.42f*l[2]});
             const hero::Vec z=L*-1.f,x=hero::unit(hero::cross({0,1,0},z)),y=hero::cross(z,x);
-            const float size=1.5f*tall,step=size/kDressShadowSize;
-            if(!(size>1.e-4f)||!std::isfinite(size)||!std::isfinite(c[0]+c[1]+c[2]))continue;
+            const float size=1.5f*tall;
+            const float step=size/kDressShadowSize;
+            if(!(size>1.e-4f)||!std::isfinite(size)||!std::isfinite(c[0]+c[1]+c[2])){s.shadow_valid=false;continue;}
             const hero::Vec centre{c[0],c[1],c[2]};
             const auto row=[&](float* to,hero::Vec axis,bool snap){
                 float o=hero::dot(axis,centre);
@@ -461,9 +519,16 @@
             };
             row(s.shadow[0],x,true);row(s.shadow[1],y,true);row(s.shadow[2],z,false);
             s.shadow[3][0]=float(kDressShadowSize);s.shadow[3][1]=1.4f*step;s.shadow[3][2]=1.5f*1.85f;s.shadow[3][3]=1.3f/kDressShadowSize;
-            s.shaded=any=true;
+            s.shaded=true;
+            DressGpu::ShadowKey& key=keys[i];
+            key.owner=d;
+            key.pose_gen=s.pose_gen;
+            key.item=(h.present&(1ull<<a.held))!=0;
+            std::memcpy(key.mv,f.view.view_matrix.data(),sizeof key.mv);
+            std::memcpy(key.shadow,s.shadow,sizeof key.shadow);
+            if(!s.shadow_valid||!(s.shadow_key==key)){render_slice[i]=true;any_render=true;}
         }
-        if(!any)return;
+        if(!any_render)return;
         const auto turn=[&](D3D12_RESOURCE_STATES to){
             if(dress_shadow_state==to)return;
             const auto b=transition(dress_shadow.get(),dress_shadow_state,to);
@@ -480,7 +545,7 @@
         cmd->RSSetViewports(1,&vp);cmd->RSSetScissorRects(1,&all);
         for(unsigned i=0;i<4;++i){
             auto& s=dress_gpu[i];
-            if(!s.shaded)continue;
+            if(!s.shaded||!render_slice[i])continue;
             const auto& h=heroes[i];
             const auto& d=*hero_dressed(h);
             const auto target=hero_dress_shadow_target(i);
@@ -492,7 +557,7 @@
             const uint64_t at=(uint64_t(ctx_index)*4+i)*kDrawStride;
             std::memcpy(dress_shadow_constants_p+at,&cb,sizeof cb);
             cmd->SetGraphicsRootConstantBufferView(0,dress_shadow_constants->GetGPUVirtualAddress()+at);
-            const bool item=(h.present&(1ull<<h.asset->held))!=0;
+            const bool item=keys[i].item;
             int stream=-1;
             for(const auto& p:d.data.parts){
                 if(!p.count||p.shade||((p.flags&hero::DressPart::kHeld)&&!item))continue;
@@ -503,6 +568,8 @@
                 if(cut)set_graphics_root_descriptor_table(2,hero_dress_picture(*h.asset,d,p).srv);
                 cmd->DrawIndexedInstanced(p.count,1,p.first,0,0);
             }
+            s.shadow_key=keys[i];
+            s.shadow_valid=true;
         }
         turn(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         if(scissor_cur.right>scissor_cur.left)cmd->RSSetScissorRects(1,&scissor_cur);
@@ -536,6 +603,13 @@
         s.arm_mask=h.arm_mask;s.arm_owner=&d;
         return s.arm_indices.get()!=nullptr;
     }
+    // Strengths of a hero's lights: key; sky, ground, back, the team's rim. The select stage has no surroundings that could
+    // light him (its meter sees a black picture), so its own lamps are stronger.
+    struct HeroLamps{float key;float other[4];};
+    const HeroLamps& hero_lamps()const{
+        static constexpr HeroLamps place{1.f,{1.f,1.f,1.f,1.f}},stage{2.1f,{5.f,4.5f,1.5f,1.7f}};
+        return hero_stage_wish.keep?stage:place;
+    }
     // Draws the hero in his dress. `src`: the constants of hero_draw. False: draw the pack as it is.
     bool hero_dress_draw(const HeroInstance& h,const DrawCB& src,const DrawState& state,bool fog_on,bool show_item){
         const auto* d=hero_dressed(h);
@@ -552,9 +626,11 @@
         const auto put=[](float* to,float x,float y,float z,float w){to[0]=x;to[1]=y;to[2]=z;to[3]=w;};
         // Strengths of the light; its colours are in the shader (kKey and the others).
         put(base.matmap,-1.f,1.f,dress_gamma,s.shaded&&!arms?float(slot+1):0.f);
-        put(base.mattint,1.f,1.f,1.f,1.f);
+        const auto& lamp=hero_lamps();
+        put(base.mattint,lamp.key,lamp.key,lamp.key,1.f);
         std::memcpy(base.stain_sphere,s.shadow,sizeof s.shadow);
-        for(unsigned k=0;k<4;++k)put(base.stain_pigment[k],1.f,1.f,1.f,0.f);
+        for(unsigned k=0;k<4;++k)put(base.stain_pigment[k],lamp.other[k],lamp.other[k],lamp.other[k],0.f);
+        base.stain_pigment[3][3]=hero_stage_wish.keep?1.f:0.f; // preserve the select stage's studio lighting
         const bool moved=hero_history&&g.moved;
         const bool smooth=opt.msaa>1;
         set_graphics_root_descriptor_table(6,dress_shadow_srv);

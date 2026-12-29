@@ -315,8 +315,8 @@ int main(int argc, char** argv) {
         const char* quality = std::getenv("GDL_SCENE_WATER_QUALITY");
         const bool water = quality && *quality && std::strcmp(quality, "off") && std::strcmp(quality, "0");
         const bool keep_hidden = !opt.exact565 && (water || weather::parse_level(opt.dynamic_weather, std::getenv("GDL_SCENE_WEATHER")) > 0);
-        auto capture = [&](const std::vector<uint8_t>& ram, SceneFrame& f) {
-            cap.capture(ram.data(), f, keep_hidden || wide_cull || check_cull || draw_distance > 0 || free_cam || rig_on || fp_slot>=0);
+        auto capture = [&](SceneCapture& source, const std::vector<uint8_t>& ram, SceneFrame& f) {
+            source.capture(ram.data(), f, keep_hidden || wide_cull || check_cull || draw_distance > 0 || free_cam || rig_on || fp_slot>=0);
             if (free_cam) TitleCamera::transform(f, cam_pose);
             if (rig_on) {
                 PlayerCameraRig rig;
@@ -372,9 +372,9 @@ int main(int argc, char** argv) {
                 }
             }
         };
-        if (!history.empty()) { const std::vector<uint8_t> h = load_snapshot(history); capture(h, fh); have_history = true; }
-        capture(ram_a, fa);
-        if (!ram_b.empty()) capture(ram_b, fb);
+        if (!history.empty()) { const std::vector<uint8_t> h = load_snapshot(history); capture(cap, h, fh); have_history = true; }
+        capture(cap, ram_a, fa);
+        if (!ram_b.empty()) capture(cap, ram_b, fb);
         if (features) report_features(GuestRam(ram_a.data()), fa, textures);
 
         // --foreign-device: device and queue created here, as a presenter would, and handed over
@@ -536,17 +536,22 @@ int main(int argc, char** argv) {
                 const std::vector<uint8_t> first_picture = colour;
                 const std::vector<uint8_t> ram_o = load_snapshot(flush_other);
                 SceneCapture cap_o;
+                cap_o.set_enhancements(opt.enhancements);
+                cap_o.set_gore_level(static_cast<GoreLevel>(opt.gore_level));
                 SceneFrame fo;
-                cap_o.capture(ram_o.data(), fo, keep_hidden);
-                if (keep_hidden) fo.retain_water_world(true);
-                if (!mirror_world) fo.water_world.reset();
+                // Independent capture history, same camera, visibility and LOD as a fresh run of this level.
+                capture(cap_o, ram_o, fo);
                 renderer.flush_caches();
+                // Match the live scene source. Both maps reuse texture slots,
+                // including aliases and animated frames such as torch flames.
+                textures.reset();
                 FrameInfo io;
                 renderer.render(GuestRam(ram_o.data()), fo, nullptr, nullptr, targets, &io);
                 const RenderStats so = renderer.stats();
                 emit(out + "_other", io, "other level after flush_caches()");
                 print_stats("other level after flush", so);
                 renderer.flush_caches();
+                textures.reset();
                 renderer.render(s, cur, prev, prev ? &idx : nullptr, targets, &info);
                 const RenderStats sa = renderer.stats();
                 off.read(colour, motion, depth, layer);

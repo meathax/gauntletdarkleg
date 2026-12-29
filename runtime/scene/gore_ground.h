@@ -152,11 +152,12 @@ private:
     mutable std::vector<Frame> frames_;
 
     const Frame& world_frame(uint32_t node) const {
-        for (const Frame& f : frames_) if (f.node == node) return f;
+        const auto it = std::lower_bound(frames_.begin(), frames_.end(), node,
+                                         [](const Frame& f, uint32_t n) { return f.node < n; });
+        if (it != frames_.end() && it->node == node) return *it;
         Frame f{node, false, {}, {}};
         f.ok = node_world(ram_, node, f.world) && affine_inverse(f.world, f.inverse);
-        frames_.push_back(f);
-        return frames_.back();
+        return *frames_.insert(it, f);
     }
 
     // One collision object (record of 0x3C bytes): `count` triangles from its first (+0x38), through `indices`

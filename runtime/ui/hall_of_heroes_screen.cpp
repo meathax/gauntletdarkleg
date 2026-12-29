@@ -664,6 +664,11 @@ bool HallOfHeroesScreen::process_event(const SDL_Event &event) {
         }
         return true;
     }
+    case SDL_EVENT_GAMEPAD_REMOVED:
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+        stick_x_ = 0.0f;
+        stick_y_ = 0.0f;
+        return false;
     case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
         const float norm = std::clamp(float(event.gaxis.value) / 32767.0f, -1.0f, 1.0f);
         if (event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX) stick_x_ = norm;

@@ -35,7 +35,7 @@ class Abilities {
                r.u32(cr+4) && !r.u16(cr+0x2b4) && r.f32(cr+0x1e4)>0;
     }
     static void put(Ram r,unsigned a,float v) {if(std::isfinite(v))r.put32(a,std::bit_cast<uint32_t>(v));}
-    static float rank(const Form& f) { return f.key[3]=='3'?1.2f:f.key[3]=='2'?1.1f:1.f; }
+    static float rank(const Form& f) { return 1.f+.1f*float(f.rank()); }
     static bool volley(const Form& f) {return f.specialist() || f.family==Sorcerer || f.family==Imp;}
     static bool turbo(unsigned action) {return action>=0x3f && action<=0x46;}
     static float distance2(Ram r,unsigned p,unsigned cr) {
@@ -85,6 +85,11 @@ class Abilities {
         case Tree:reach=13;stop=35;break;
         case Ice:reach=10;cone=0;stop=62;break;
         case Plague:reach=10;break;
+        case Demon:reach=9;stop=20;break;
+        case Golem:reach=14;stop=48;break;
+        case Gargoyle:reach=11;cone=.35f;stop=30;thrust=.42f;break;
+        case Priest:reach=11;stop=32;break;
+        case Reaper:reach=9;stop=40;break;
         default:return;
         }
         const float x=r.f32(p+0x28),z=r.f32(p+0x30);
@@ -108,6 +113,11 @@ class Abilities {
                 const int fields=int(stop*tier*rank(f));
                 if(int32_t(r.u32(e+0x1f0))<fields)r.put32(e+0x1f0,fields);
             }
+        }
+        // Death takes what it drains. A crowd is no fountain of health.
+        if(f.family==Reaper && reached) {
+            const float hp=r.f32(p+0x758);
+            if(hp<9999)put(r,p+0x758,std::min(9999.f,hp+9.f*float(std::min(reached,5u))));
         }
         lab.burst((p-console::kPlayers)/console::kPlayerSize,f.family,reached);
     }
@@ -136,6 +146,7 @@ public:
             journal.record(int(f-roster),delta<=64?delta:0,fired);
             if(fired)burst(r,p,c,spent);
             else rush(r,p,c);
+            if(c.volley && now>c.volley_until)c.volley=false;
             // The spread waits for the end of the Turbo animation, and so
             // does a zombie's hunger: nobody bites during the blast.
             if(turbo(r.u32(p+0x228))) {
@@ -160,7 +171,7 @@ public:
         const unsigned flags=r.u32(sp+16);
         const bool release=(flags&0x2000000) && r.u32(sp+20)==2;
         if(!release && !(c.form==f && c.volley && time(r)<=c.volley_until))return;
-        c.volley=false;weapons.charge(i,0);
+        c.volley=false;weapons.charge(i,0);loaded_until[i]=0.f;
         if((flags&0x580000) || (r.u32(p+0xfc)&0xc000))return;
         // Use the native three/five shot fan, preserving pickup precedence.
         unsigned free=0;
@@ -179,6 +190,12 @@ public:
             // The countdown runs two fields at a time and can rest at -1.
             const int frames=style==Style::Chill?24:style==Style::Crush?15:style==Style::Thrust?7:0;
             if(frames && frames>int32_t(r.u32(cr+0x1f0)))r.put32(cr+0x1f0,frames);
+        }
+        if(f && f->family==Reaper && valid(r,p) && target(r,cr) && distance2(r,p,cr)<=49 && r.u32(p+0x228)>=0x17 && r.u32(p+0x228)<0x3d) {
+            auto& c=charges_[i];
+            const float hp=r.f32(p+0x758);
+            // A little life with each touch, at most three times a second.
+            if(c.form==f && time(r)>=c.bitten && hp<9999) {c.bitten=time(r)+.3f;put(r,p+0x758,std::min(9999.f,hp+2.f));}
         }
         if(!f || f->family!=Zombie || f->specialist() || !valid(r,p) || !target(r,cr) || distance2(r,p,cr)>49)return;
         auto& c=charges_[i];
@@ -203,6 +220,8 @@ public:
         if(f && !f->specialist() && turbo(r.u32(console::record(i)+0x228))) {
             if(f->family==Skeleton)factor+=.18f*rank(*f);
             if(f->family==Grunt || f->family==Lizard)factor+=.12f*rank(*f);
+            if(f->family==Demon || f->family==Priest)factor+=.2f*rank(*f);
+            if(f->family==Golem || f->family==Gargoyle)factor+=.1f*rank(*f);
         }
         const float base=std::bit_cast<float>(uint32_t(bits));
         if(factor>1 && base>0 && base<10000)bits=std::bit_cast<unsigned>(base*factor);

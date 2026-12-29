@@ -140,6 +140,9 @@
         s.height=height;
         const float mid[]={s.feet[0],s.feet[1]+height*.5f,s.feet[2]};
         mat_xform(v.view_matrix,mid,s.chest);
+        const auto* vm=hero_view(h);
+        const bool eyes=vm!=nullptr;          // his body is behind the lens: the meter reads the place ahead (scene_viewmodel.inl)
+        if(eyes)hero_view_meter(v,s.chest,s.height);
         if(!(s.chest[2]>std::max(.001f,v.near_z))){s.height=0;return;}
         const float span=height*v.yscale/s.chest[2];
         const bool quiet=spfx.reduced_motion||!spfx.flash;
@@ -161,10 +164,16 @@
         Vec impact{m[0]*from.x+m[6]*from.z,m[1]*from.x+m[7]*from.z,m[2]*from.x+m[8]*from.z};
         if(hero::length(impact)<.1f)impact={-.65f,.55f,-.5f};
         put(p[2],impact,quiet||h.hit_time<0?0.f:std::clamp(1.f-(h.time-h.hit_time)/.18f,0.f,1.f));
-        Vec focus=h.spell_node?hero_magic(h):hero_focus(h);
-        if(!h.spell_node&&h.focus_time<0)focus={mid[0],mid[1]+height*.26f,mid[2]};
-        const float xyz[]={focus.x,focus.y,focus.z};
-        mat_xform(m,xyz,p[3]);
+        if(eyes){
+            // Viewmodel shading position P is in isotropic eye space (p * kViewScale); bind palm/tip directly in that space.
+            const auto pt=(h.spell_node||h.focus_time<0)?vm->out.palm:vm->out.tip;
+            p[3][0]=pt.x*kViewScale;p[3][1]=pt.y*kViewScale;p[3][2]=pt.z*kViewScale;
+        }else{
+            Vec focus=h.spell_node?hero_magic(h):hero_focus(h);
+            if(!h.spell_node&&h.focus_time<0)focus={mid[0],mid[1]+height*.26f,mid[2]};
+            const float xyz[]={focus.x,focus.y,focus.z};
+            mat_xform(m,xyz,p[3]);
+        }
         p[3][3]=h.cast_time<0?0.f:std::clamp(1.f-(h.time-h.cast_time)/.52f,0.f,1.f)*(quiet?.28f:1.f);
         put(p[4],a.glow>0?hero_magic_colour(h.cls,h.colour):secondary[h.colour],float(h.invulnerable));
         mat_xform(m,s.feet,p[5]);p[5][3]=height;
@@ -172,6 +181,7 @@
         const Vec spill=hero::mix(team,secondary[h.colour],.32f);
         s.colour[0]=spill.x;s.colour[1]=spill.y;s.colour[2]=spill.z;
         s.power=1.f+.32f*h.rage+.35f*p[3][3];
+        if(eyes){hero_view_place(p[5]);s.power=0;}      // no air to light around him
     }
 
     void hero_light_finish(const FrameCB& fc,const D3D12_VIEWPORT& vp,
@@ -193,6 +203,12 @@
             std::copy_n(s.chest,3,rows[2]);
             for(int k=0;k<3;++k)rows[2][k]-=.5f*s.height*fc.world_y[k];
             rows[2][3]=s.weight;
+            // The light pass draws all four heroes together. Give each stage
+            // light the same horizontal limits as its model.
+            if(hero_stage_wish.keep){
+                const auto pane=hero_stage_pane(i);
+                rows[3][0]=float(pane.left);rows[3][1]=float(pane.right);
+            }
         }
         if(!mask)return;
         std::copy_n(fc.world_y,3,cb.p[16]);

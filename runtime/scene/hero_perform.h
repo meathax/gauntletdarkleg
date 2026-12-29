@@ -32,6 +32,7 @@ struct HeroTree {               // the nodes of one hero, in the order of the an
     const uint32_t* nodes = nullptr;
     unsigned count = 0;
     int cls = -1, colour = -1;  // colour: 0 yellow, 1 blue, 2 red, 3 green
+    uint32_t weapon = 0;        // what the hand holds, a node of its own below it
 };
 
 class HeroPerformer : public BodyMotion {
@@ -39,7 +40,8 @@ public:
     HeroPerformer();
     ~HeroPerformer() override;
 
-    // Folder of the <class>.gdp files; a class without one keeps the arcade's animation. Empty: off. From any thread.
+    // Folder of the <class>.gdp files; a class without one keeps the arcade's animation, but no hand is bent as no wrist bends
+    // (hero_wrist.inl). Empty: off. From any thread.
     void open(const std::filesystem::path& folder);
     bool enabled() const;
     // Bits of the players who keep the arcade's animation (first person).
@@ -47,7 +49,8 @@ public:
 
     // All four players of the game.
     void step(const GuestRam& ram) override;
-    // One hero from elsewhere (the select screen). `clip` names the sequence of an index. False: nothing to show.
+    // One hero from elsewhere (the select screen). `clip` names the sequence of an index. False: the arcade's clip, though local_of may
+    // still have a hand.
     bool play(const GuestRam& ram, unsigned slot, const HeroTree& tree, const HeroClock& clock, const char* clip);
     void begin();               // forget the matrices of the last step
     void reset();               // cut: no memory of earlier poses

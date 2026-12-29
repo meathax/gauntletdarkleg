@@ -76,9 +76,9 @@ std::vector<float> to_stereo(const std::vector<float> &mono,float peak){
 std::vector<float> synthesise_ui_sound(UiSound sound){
     std::vector<float> mono;
     switch(sound){
-    case UiSound::Move:stone_tap(mono,0,1.0f,165.0);return to_stereo(mono,0.06f);
+    case UiSound::Move:stone_tap(mono,0,1.0f,165.0);return to_stereo(mono,0.08f);
     case UiSound::Select:
-        stone_tap(mono,0,0.5f,140.0);bell(mono,0,329.63,0.6f,0.95,0.0,0.0);return to_stereo(mono,0.15f);
+        stone_tap(mono,0,0.5f,140.0);bell(mono,0,329.63,0.6f,0.95,0.0,0.0);return to_stereo(mono,0.14f);
     case UiSound::Back:
         stone_tap(mono,0,0.6f,120.0);bell(mono,0,220.0,0.6f,0.55,0.6,0.015);return to_stereo(mono,0.11f);
     default:{
@@ -86,7 +86,7 @@ std::vector<float> synthesise_ui_sound(UiSound sound){
         static constexpr double note[4]={293.66,329.63,392.00,440.00};
         const int p=int(sound)-int(UiSound::Join1);
         stone_tap(mono,0,0.45f,140.0);bell(mono,0,note[std::clamp(p,0,3)],0.6f,1.1,0.0,0.0);
-        return to_stereo(mono,0.16f);
+        return to_stereo(mono,0.14f);
     }
     }
 }
@@ -105,7 +105,7 @@ void UiSounds::close(){
 UiSounds::~UiSounds(){ close(); }
 bool UiSounds::open(){
     if(ok_&&MasterBus::get().device())return true; // (SDL moves a logical device of the default to the new default itself when the old one goes away)
-    if(ok_)close();   // the bus was closed under us: start over on the next device
+    if(ok_){close();tried_=false;}   // the bus switched or closed under us: reconnect immediately without a 5 s blackout
     // A failed open is retried at most every 5 seconds, so menu sounds recover after the device returns.
     const uint64_t now=SDL_GetTicks();
     if(tried_&&now-last_try_ms_<5000)return false;
@@ -135,7 +135,7 @@ void UiSounds::play(UiSound sound,float volume){
     if(!stream)return;
     // Each sound has its own stream: a new tap restarts the tap without cutting a ringing bell.
     SDL_ClearAudioStream(stream);
-    SDL_SetAudioStreamGain(stream,std::clamp(volume,0.0f,1.0f));
+    SDL_SetAudioStreamGain(stream,std::pow(std::clamp(volume,0.0f,1.0f),1.5f));
     const auto &pcm=pcm_[size_t(sound)];
     SDL_PutAudioStreamData(stream,pcm.data(),int(pcm.size()*sizeof(float)));
 }

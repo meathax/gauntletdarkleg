@@ -20,6 +20,9 @@ constexpr const char* kCodes[16] = {"war", "val", "wiz", "arc", "dwf", "kni", "s
 constexpr const char* kColours[4] = {"yel", "blu", "red", "gre"};
 enum Part { kPelvis, kChest, kNeck, kHead, kArmL, kForeL, kHandL, kArmR, kForeR, kHandR, kThighL, kShinL, kFootL, kThighR, kShinR, kFootR };
 constexpr int kUpper[kParts] = {-1, kPelvis, kChest, kChest, kChest, kArmL, kForeL, kChest, kArmR, kForeR, kPelvis, kThighL, kShinL, kPelvis, kThighR, kShinR};
+// What a part's blending is measured against: arms go with the chest, forearms with the arms, hands with the forearms, or a change of
+// stance would bend wrists and elbows the wrong way on its road. Everything else is blended as it stands in the world.
+constexpr int kAgainst[kParts] = {-1, -1, -1, -1, kChest, kArmL, kForeL, kChest, kArmR, kForeR, -1, -1, -1, -1, -1, -1};
 enum Mode : int { kArcade, kIdle, kGait, kStrike, kAfter, kHold, kSpan, kOwn, kFree };
 enum Flag : uint16_t { kLoop = 1, kCycle = 2 };
 enum Mark { kZero, kGo, kHit, kHit2, kHit3, kHoldMark, kAfterMark, kEnd, kLoopA, kLoopB };
@@ -44,10 +47,6 @@ Q unit(Q a) { const float n = std::sqrt(dot(a, a)); return n > 1e-9f ? Q{a.w / n
 V turn(Q q, V v) {
     const V u{q.x, q.y, q.z}, t = cross(u, v) * 2.f;
     return v + t * q.w + cross(u, t);
-}
-Q mix(Q a, Q b, float t) {                      // neighbours on a curve: the straight line is good enough
-    if (dot(a, b) < 0) b = {-b.w, -b.x, -b.y, -b.z};
-    return unit(Q{a.w + (b.w - a.w) * t, a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t});
 }
 V rotation(Q q) {                               // quaternion to rotation vector, the short way round
     if (q.w < 0) q = {-q.w, -q.x, -q.y, -q.z};
@@ -104,6 +103,8 @@ void fade(V& x, V& v, float half, float dt) {   // critically damped, exact for 
     v = (v - j * (y * dt)) * e;
 }
 float approach(float dt, float tau) { return 1 - std::exp(-dt / tau); }
+
+#include "hero_wrist.inl"
 
 struct Pose {                                   // turns from the T-pose; middle of the hips and both ankles, metres over the ground
     Q q[kParts];
@@ -164,10 +165,44 @@ struct Perf {
         const float t = f - float(i);
         Pose x = key(a, i);
         if (t < 1e-4f || i == j) return x;
-        const Pose y = key(a, j);
-        for (int k = 0; k < kParts; ++k) x.q[k] = mix(x.q[k], y.q[k], t);
-        for (int k = 0; k < 3; ++k) x.p[k] = x.p[k] + (y.p[k] - x.p[k]) * t;
+        // A smooth curve through the keys: straight lines between them would change speed thirty times a second.
+        const bool round = a.flags & kCycle;
+        const Pose y = key(a, j), o = key(a, round ? (i + n - 1) % n : std::max(i - 1, 0)), z = key(a, round ? (j + 1) % n : std::min(j + 1, n - 1));
+        const float t2 = t * t, t3 = t2 * t;
+        const float w[4] = {-.5f * t3 + t2 - .5f * t, 1.5f * t3 - 2.5f * t2 + 1, -1.5f * t3 + 2 * t2 + .5f * t, .5f * t3 - .5f * t2};
+        for (int k = 0; k < kParts; ++k) {
+            const Q q = x.q[k];
+            Q sum{q.w * w[1], q.x * w[1], q.y * w[1], q.z * w[1]};
+            const auto add = [&](const Q& other, float by) {
+                if (dot(q, other) < 0) by = -by;
+                sum = {sum.w + other.w * by, sum.x + other.x * by, sum.y + other.y * by, sum.z + other.z * by};
+            };
+            add(o.q[k], w[0]); add(y.q[k], w[2]); add(z.q[k], w[3]);
+            x.q[k] = unit(sum);
+        }
+        for (int k = 0; k < 3; ++k) x.p[k] = o.p[k] * w[0] + x.p[k] * w[1] + y.p[k] * w[2] + z.p[k] * w[3];
         for (int k = 0; k < 2; ++k) x.c[k] += (y.c[k] - x.c[k]) * t;
+        return x;
+    }
+    // How many frames either side belong to one picture when an act is hurried: three times as fast, single frames would flash by as jerks.
+    static float spread(float rate) { return std::clamp((rate - 1.25f) * 1.05f, 0.f, 2.4f); }
+    Pose sample(int act, float f, float wide) const {
+        Pose x = sample(act, f);
+        if (wide < .05f) return x;
+        static constexpr float at[4] = {-1, -.5f, .5f, 1}, w[4] = {.0625f, .25f, .25f, .0625f};
+        const Pose base = x;
+        Q sum[kParts];
+        for (int k = 0; k < kParts; ++k) sum[k] = {base.q[k].w * .375f, base.q[k].x * .375f, base.q[k].y * .375f, base.q[k].z * .375f};
+        for (int k = 0; k < 3; ++k) x.p[k] = base.p[k] * .375f;
+        for (int i = 0; i < 4; ++i) {
+            const Pose y = sample(act, f + at[i] * wide);
+            for (int k = 0; k < kParts; ++k) {
+                const float by = dot(base.q[k], y.q[k]) < 0 ? -w[i] : w[i];
+                sum[k] = {sum[k].w + y.q[k].w * by, sum[k].x + y.q[k].x * by, sum[k].y + y.q[k].y * by, sum[k].z + y.q[k].z * by};
+            }
+            for (int k = 0; k < 3; ++k) x.p[k] = x.p[k] + y.p[k] * w[i];
+        }
+        for (int k = 0; k < kParts; ++k) x.q[k] = unit(sum[k]);
         return x;
     }
 };
@@ -235,21 +270,26 @@ struct Slot {
     bool blending = false;
     int mode = kArcade, act = -1, option = 0;
     float at = 0, rate = 1, phase = 0, breath = 0;
+    float wide = 0;                             // frames that melt into one picture (Perf::spread)
     float idle_for = 0, fidget = 11;
     uint32_t dice = 0x9E3779B9u;
     Pose shown, before;
     float shown_dt = 0;
     int have = 0;                               // poses in shown / before
     V turn_x[kParts], turn_v[kParts], move_x[3], move_v[3];
-    float half = .08f;
+    float half = .08f, turn_half[kParts] = {};  // how fast the differences fade; a large one takes longer
+    float land = 1.5f;                          // the rate at which the blow under way arrives
     bool easing = false;
     Foot foot[2];
+    V knee[2];                                  // which way they point, in the hero's own frame
     Mat34 place{};
     bool placed = false;
     float speed = 0;                            // over the ground, units a second
+    float stride = 1;                           // how much longer the steps are than those of the performance
     V way{0, 0, 1};                             // in the hero's own frame
     V going, push, lean;                        // world: way over the ground a second and its change; the lean that answers it
     bool on = false;
+    Wrist wrist[2];                             // of the arcade's own animation: the right hand, the left
 };
 
 } // namespace
@@ -300,30 +340,63 @@ struct HeroPerformer::Impl {
         return d;
     }
 
+    static Q own(const Pose& p, int k) { return kAgainst[k] < 0 ? p.q[k] : conj(p.q[kAgainst[k]]) * p.q[k]; }
+
+    // No hand bends farther against its forearm than a wrist can.
+    static void wrists(Pose& p) {
+        for (int s = 0; s < 2; ++s) {
+            const int fore = s ? kForeR : kForeL, hand = fore + 1;
+            const V along{s ? 1.f : -1.f, 0, 0};                            // the game's space is mirrored: the left hand points to -X
+            const Q rel = conj(p.q[fore]) * p.q[hand];
+            const V is = turn(rel, along);
+            const float bend = std::acos(std::clamp(dot(is, along), -1.f, 1.f));
+            constexpr float free = 1.05f, more = .3f;
+            if (bend <= free) continue;
+            const V axis = unit(cross(is, along), {0, 0, 1});
+            p.q[hand] = unit(p.q[fore] * (rotation(axis * (bend - free - more * std::tanh((bend - free) / more))) * rel));
+        }
+    }
+
+    // Nor does a hand flip over or a head whip round from one picture to the next.
+    static void joints(const Slot& h, Pose& p, float dt) {
+        if (!h.have || dt < 1e-4f || dt > .1f) return;
+        static constexpr struct { int part, on; float most; } list[] = {{kNeck, kChest, 9}, {kHead, kNeck, 9}, {kHandL, kForeL, 22}, {kHandR, kForeR, 22}};
+        for (const auto& j : list) {
+            const Q was = conj(h.shown.q[j.on]) * h.shown.q[j.part], is = conj(p.q[j.on]) * p.q[j.part];
+            const V turned = rotation(is * conj(was));
+            const float n = length(turned), most = j.most * dt;
+            if (n > most) p.q[j.part] = unit(p.q[j.on] * (rotation(turned * (most / n)) * was));
+        }
+    }
+
     // Start something else: keep the picture and its movement, and let the difference fade out.
     static void ease(Slot& h, const Pose& to, const Pose& next, float step, float half) {
-        h.half = half;
+        h.half = std::max(half, .06f);
         if (!h.have) { h.easing = false; return; }
         h.easing = true;
         const float was = h.have > 1 && h.shown_dt > 1e-4f ? 1 / h.shown_dt : 0, will = step > 1e-4f ? 1 / step : 0;
         for (int k = 0; k < kParts; ++k) {
-            h.turn_x[k] = rotation(h.shown.q[k] * conj(to.q[k]));
-            V v = rotation(h.shown.q[k] * conj(h.before.q[k])) * was - rotation(next.q[k] * conj(to.q[k])) * will;
+            const Q now = own(h.shown, k), goal = own(to, k);
+            h.turn_x[k] = rotation(now * conj(goal));
+            V v = rotation(now * conj(own(h.before, k))) * was - rotation(own(next, k) * conj(goal)) * will;
             const float n = length(v);
-            if (n > 14) v = v * (14 / n);
+            if (n > 34) v = v * (34 / n);
             h.turn_v[k] = v;
+            const bool leg = k == kPelvis || k >= kThighL;                  // hips and legs are heavier than arms
+            h.turn_half[k] = std::max(half, leg ? .06f : 0.f) * (1 + .55f * std::min(length(h.turn_x[k]), 1.8f));
         }
         for (int k = 0; k < 3; ++k) {
             h.move_x[k] = h.shown.p[k] - to.p[k];
             V v = (h.shown.p[k] - h.before.p[k]) * was - (next.p[k] - to.p[k]) * will;
             const float n = length(v);
-            if (n > 4) v = v * (4 / n);
+            if (n > 16) v = v * (16 / n);
             h.move_v[k] = v;
         }
     }
     static void jump(Slot& h, int act, float at, float rate, float half) {
         const Perf& p = *h.perf;
-        const Pose to = p.sample(act, at), next = p.sample(act, at + std::max(rate, .1f));
+        h.wide = Perf::spread(rate);
+        const Pose to = p.sample(act, at, h.wide), next = p.sample(act, at + std::max(rate, .1f), h.wide);
         ease(h, to, next, 1 / 30.f, half);
         h.act = act; h.at = at; h.rate = rate;
     }
@@ -361,16 +434,19 @@ struct HeroPerformer::Impl {
         case kIdle: {
             const bool idling = has(h.act) >= 0;
             const bool act = h.act >= 0 && !idling && !(p.acts[size_t(h.act)].flags & kCycle) && came != kOwn && came != kArcade && came != kSpan;
-            if (act && h.at < end() - .5f) {                                // the rest of what was begun
+            // the rest of what was begun, as long as something moves
+            const bool still = act && gap(p.sample(h.act, h.at), p.sample(h.act, std::min(h.at + 7, end()))) < .05f && gap(p.sample(h.act, h.at), p.sample(h.act, end())) < .25f;
+            if (act && h.at < end() - .5f && !still) {
                 h.rate += (1.15f - h.rate) * approach(dt, .22f);
                 h.at = std::min(h.at + h.rate * frames, end());
                 h.idle_for = 0;
                 return;
             }
-            const int halt = came == kGait && h.have ? h.perf->act_of(h.act >= 0 && p.acts[size_t(h.act)].pace > 3.4f ? "runstop" : "stop") : -1;
-            if (halt >= 0) {                                                // the last step into the stance
-                const float last = float(p.acts[size_t(halt)].frames - 1), a = last * .25f;
-                jump(h, halt, closest(h, halt, a, last - 9), 1.2f, .075f);
+            const bool ran = h.act >= 0 && p.acts[size_t(h.act)].pace > 3.4f;
+            const int halt = came == kGait && h.have ? h.perf->act_of(ran ? "runstop" : "stop") : -1;
+            if (halt >= 0) {                                                // the last step into the stance: the hero stands already, so not a long one
+                const float last = float(p.acts[size_t(halt)].frames - 1), a = last * (ran ? .58f : .4f);
+                jump(h, halt, closest(h, halt, a, last - 9), 1.25f, ran ? .11f : .085f);
                 h.idle_for = 0;
                 return;
             }
@@ -412,7 +488,9 @@ struct HeroPerformer::Impl {
             const float natural = std::max(pace, .35f * a.pace) / std::max(a.pace, .1f), longer = natural * cycle / a.cycle;
             const bool own = (clip.count > 1 && pick == clip.option[0].act) || longer < .8f || longer > kLonger;
             const float stretch = clip.count > 1 && pick == clip.option[0].act ? std::clamp(std::sqrt(natural), .6f, 1.2f) : std::clamp(longer, .8f, kLonger);
-            const float step = own ? std::min(natural / stretch, kQuicker) / a.cycle : 1 / cycle;
+            const float due = own ? std::min(natural / stretch, kQuicker) / a.cycle : 1 / cycle;
+            // The two halves of the arcade's cycle are not equally long; the legs turn over evenly.
+            const float step = came == kGait && pick == h.act && h.rate > 0 ? h.rate * 30 / a.frames + (due - h.rate * 30 / a.frames) * approach(dt, .15f) : due;
             if (came != kGait || h.act < 0 || !(p.acts[size_t(h.act)].flags & kCycle)) h.phase = want - step * dt;
             if (pick != h.act || came != kGait) jump(h, pick, (h.phase - std::floor(h.phase)) * a.frames, step * a.frames / 30, came == kGait ? .1f : .085f);
             h.phase += step * dt;
@@ -429,10 +507,11 @@ struct HeroPerformer::Impl {
         case kStrike: {
             const float share = std::min(clip.number, 1.f), extra = std::max(clip.number - 1, 0.f);
             const float time = std::max(0.f, left - (1 - share) * h.clip_len) + extra;
+            bool began = fresh;
             int in = !fresh && came == kStrike && h.option < clip.count && clip.option[h.option].act == h.act ? h.option : -1;
             if (in < 0 && h.act >= 0) for (int i = 0; i < clip.count; ++i) {
                 const Option& o = clip.option[i];
-                if (o.act == h.act && h.at >= mark(h, o.act, o.from) - 1.5f && h.at < mark(h, o.act, o.to) - (fresh ? 1 : -9)) { in = i; break; }
+                if (o.act == h.act && h.at >= mark(h, o.act, o.from) - 9 && h.at < mark(h, o.act, o.to) - (fresh ? 1 : -9)) { in = i; break; }
             }
             if (in < 0) {
                 float best = 1e9f, at = 0;
@@ -441,31 +520,37 @@ struct HeroPerformer::Impl {
                     const float to = mark(h, o.act, o.to), from = std::max(0.f, mark(h, o.act, o.from) - (o.from == kGo ? 3.f : 1.f));
                     for (float s = from; s <= to - 2; s += 1) {
                         const float need = (to - s) / std::max((time + dt) * 30, 1.f);
-                        const float hurry = std::max(0.f, need - 2.2f), slack = std::max(0.f, .8f - need);
+                        const float hurry = std::max(0.f, need - 1.9f), slack = std::max(0.f, .8f - need);
                         const float d = (h.have ? gap(h.shown, p.sample(o.act, s)) : 0) + hurry * hurry * .8f + slack * slack * 3 + (o.act == h.act ? 0 : .02f * i);
                         if (d < best) { best = d; in = i; at = s; }
                     }
                 }
                 if (in < 0) { in = 0; at = mark(h, clip.option[0].act, clip.option[0].from); }
                 const float to = mark(h, clip.option[in].act, clip.option[in].to);
-                jump(h, clip.option[in].act, at, .8f * (to - at) / std::max((time + dt) * 30, 1.f), std::clamp(time * .22f, .035f, .08f));
+                jump(h, clip.option[in].act, at, .75f * (to - at) / std::max((time + dt) * 30, 1.f), std::clamp(time * .22f, .045f, .09f));
+                began = true;
             }
-            h.option = in;
-            const float to = mark(h, h.act, clip.option[in].to);
-            if (h.at < to && time > dt * .5f + 1e-4f) {
-                // Faster and faster towards the blow, and there exactly on time.
-                h.rate = .82f * (to - h.at) / ((time + dt) * 30);
-                h.at = std::min(h.at + h.rate * frames, to);
-            } else if (h.at < to) h.at = to;                                // the blow lands now
-            else if (share < 1) {                                           // the same clip shows the rest of the move
+            const float to = mark(h, h.act, clip.option[in].to), togo = time + dt, last = float(p.acts[size_t(h.act)].frames - 1);
+            if (began || in != h.option) {                                  // how fast the blow should be when it lands
+                h.land = std::clamp(1.35f * (to - h.at) / std::max(togo * 30, 1.f), 1.f, 2.9f);
+                h.option = in;
+            }
+            if (h.at < to && togo > 1.5f * dt && dt > 0) {
+                // One smooth curve from the present speed to the landing, there exactly on time. Planned anew at every step it stays the same.
+                // More than the body can do in the time: the blow lands a little late and swings on.
+                const float way = std::min(to - h.at, 3.6f * togo * 30), span = togo * 30, u = dt / togo, u2 = u * u, u3 = u2 * u, mean = way / span;
+                const float r0 = std::min(h.rate, 2.8f * mean), r1 = std::min(h.land, 2.8f * mean);
+                h.at = std::min(h.at + way * (3 * u2 - 2 * u3) + span * (r0 * (u - 2 * u2 + u3) + r1 * (u3 - u2)), to);
+                h.rate = std::max(mean * 6 * (u - u2) + r0 * (1 - 4 * u + 3 * u2) + r1 * (3 * u2 - 2 * u), .1f);
+            } else if (share < 1) {                                         // the same clip shows the rest of the move
                 h.rate += (std::clamp((end() - h.at) / std::max(left * 30, 5.f), .9f, 2.4f) - h.rate) * approach(dt, .1f);
                 h.at = std::min(h.at + h.rate * frames, std::max(end(), h.at));
-            }
+            } else h.at = std::min(h.at + h.rate * frames, std::max(h.at, std::min(to + 4, last)));     // it swings through until the next clip
             return;
         }
         case kAfter: {
             const int i = has(h.act);
-            if (i < 0 || h.at < mark(h, h.act, clip.option[i].from) - 3) {
+            if (i < 0 || h.at < mark(h, h.act, clip.option[i].from) - 9) {
                 float best = 1e9f, at = 0;
                 int in = 0;
                 for (int k = 0; k < clip.count; ++k) {
@@ -477,7 +562,7 @@ struct HeroPerformer::Impl {
                 }
                 jump(h, clip.option[in].act, at, std::max(h.rate, 1.f), .07f);
             }
-            h.rate += (clip.number - h.rate) * approach(dt, .09f);
+            h.rate += (clip.number - h.rate) * approach(dt, .11f);
             h.at = std::min(h.at + h.rate * frames, std::max(end(), h.at));
             return;
         }
@@ -543,7 +628,12 @@ struct HeroPerformer::Impl {
             h.perf = file(tree.cls);
             h.dice += tree.root * 7 + index;
         }
-        if (!h.perf) return false;
+        if (!h.perf) {                                                      // the arcade's clip, with hands as hands are
+            const float dt = h.now >= 0 ? t.now - h.now : 0;
+            h.now = t.now;
+            natural_hands(s, tree, h.wrist, dt < 0 && dt > -.2f ? 0 : dt, [&](uint32_t node, const Mat34& m) { put(node, m); });
+            return false;
+        }
         const Body& b = h.perf->body[tree.colour];
         if (b.nodes.empty() || b.nodes.size() != tree.count) return false;
         for (float v : place) if (!std::isfinite(v)) { h.have = 0; return false; }
@@ -588,7 +678,8 @@ struct HeroPerformer::Impl {
         Pose p;
         if (clip) {
             direct(h, *clip, t, fresh, dt);
-            p = h.perf->sample(h.act, h.at);
+            h.wide += (Perf::spread(h.rate) - h.wide) * approach(dt, .04f);
+            p = h.perf->sample(h.act, h.at, h.wide);
             if (h.mode == kHold) {                                          // a held pose breathes like the stance
                 for (const Clip& c : h.perf->clips) if (c.mode == kIdle) {
                     const int idle = c.option[0].act;
@@ -619,9 +710,10 @@ struct HeroPerformer::Impl {
         // the difference to what was shown before, fading
         if (h.easing) {
             float rest = 0;
-            for (int k = 0; k < kParts; ++k) {
-                fade(h.turn_x[k], h.turn_v[k], h.half, dt);
-                p.q[k] = unit(rotation(h.turn_x[k]) * p.q[k]);
+            const Pose goal = p;
+            for (int k = 0; k < kParts; ++k) {                              // a part comes after the one it is measured against
+                fade(h.turn_x[k], h.turn_v[k], h.turn_half[k], dt);
+                p.q[k] = unit((kAgainst[k] < 0 ? Q{} : p.q[kAgainst[k]]) * (rotation(h.turn_x[k]) * own(goal, k)));
                 rest = std::max(rest, length(h.turn_x[k]));
             }
             for (int k = 0; k < 3; ++k) {
@@ -631,13 +723,14 @@ struct HeroPerformer::Impl {
             }
             if (rest < .004f) h.easing = false;
         }
+        if (clip) { wrists(p); joints(h, p, dt); wrists(p); }
         if (dt > 1e-4f || !h.have) { h.before = h.shown; h.shown_dt = dt; h.have = std::min(h.have + 1, 2); }
         h.shown = p;
         if (clip) weigh(h, p, place);
         stand(h, b, p, place, dt);
         h.place = place; h.placed = true;
         h.on = clip != nullptr;
-        build(s, tree, b, p);
+        build(s, tree, b, p, h, dt);
         return true;
     }
 
@@ -660,8 +753,10 @@ struct HeroPerformer::Impl {
         if (h.mode == kGait && h.act >= 0) {
             const Act& a = h.perf->acts[size_t(h.act)];
             const float cycle = float(a.frames) / std::max(h.rate * 30, .1f);
-            const float need = h.speed * b.scale * cycle / std::max(a.pace * a.cycle, .1f), k = std::clamp(need, .25f, 1.4f);
-            slides = need > k * 1.12f;                                      // short legs cannot cover the ground: nothing to hold on to
+            const float need = h.speed * b.scale * cycle / std::max(a.pace * a.cycle, .1f), goal = std::clamp(need, .25f, 1.4f);
+            h.stride += (goal - h.stride) * approach(dt, .06f);             // another gait has other steps
+            const float k = h.stride;
+            slides = need > goal * 1.12f;                                      // short legs cannot cover the ground: nothing to hold on to
             p.p[0].y -= .07f * std::max(0.f, k - 1);                        // long strides sit lower
             for (int i = 1; i < 3; ++i) {
                 const float along = (p.p[i].z - p.p[0].z) * k;
@@ -683,7 +778,7 @@ struct HeroPerformer::Impl {
                 f.slip.y = .07f * m * 4 * t * (1 - t);
                 if (t >= 1) { f.step = 0; f.slip.y = 0; f.held = p.c[i] > .5f; f.lock = now + f.slip; }
                 f.slip_v = {};
-            } else if (p.c[i] > .5f && !slides) {
+            } else if (p.c[i] > (gait ? (f.held ? .4f : .3f) : .5f) && !slides) {
                 if (!f.held) { f.held = true; f.lock = now + V{f.slip.x, 0, f.slip.z}; f.slip_v = {}; f.wait = 0; }
                 f.slip = {f.lock.x - now.x, 0, f.lock.z - now.z};
                 const float off = length(f.slip) / m;
@@ -703,7 +798,7 @@ struct HeroPerformer::Impl {
         }
     }
 
-    void build(const GuestRam& s, const HeroTree& tree, const Body& b, const Pose& p) {
+    void build(const GuestRam& s, const HeroTree& tree, const Body& b, const Pose& p, Slot& h, float dt) {
         const float metre = 1 / b.scale;
         const auto units = [&](V v) { return v * metre + V{0, b.lift, 0}; };
         Q r[kParts];
@@ -721,24 +816,51 @@ struct HeroPerformer::Impl {
             const V hip = joint[thigh], knee = joint[shin], ankle = joint[foot];
             const float l1 = length(knee - hip), l2 = length(ankle - knee), far = (l1 + l2) * .998f;
             V to = units(p.p[side + 1]) - hip;
-            const float want = std::clamp(length(to), std::fabs(l1 - l2) * 1.05f + 1e-3f, far);
+            // A knee folds so far and no farther, and towards its full length a leg stretches softly.
+            const float least = .3f * (l1 + l2);
+            float want = length(to);
+            const float soft = .955f * (l1 + l2);
+            if (want > soft) want = soft + (far - soft) * (1 - std::exp(-(want - soft) / (far - soft)));
+            want = std::max(want, least);
             to = unit(to, {0, -1, 0});
-            // bend: the plane of the performance's leg
+            // The knee goes where the front of the thigh looks. Its own small bend says nothing when the leg is nearly straight: it could
+            // point backwards.
             const V u = unit(ankle - hip, {0, -1, 0});
-            V out = knee - hip;
+            V out = turn(p.q[thigh], {0, 0, 1});
             out = out - u * dot(out, u);
             V ahead = turn(r[kPelvis], {0, 0, 1});
             ahead = unit(ahead - u * dot(ahead, u), {0, 0, 1});
-            const float bent = length(out) / std::max(l1, 1e-3f);
-            out = unit(unit(out, ahead) * std::min(bent * 8, 1.f) + ahead * std::max(0.f, 1 - bent * 8), ahead);
+            out = unit(out + ahead * .12f, ahead);
             const Q swing = between(u, to);
             out = turn(swing, out);
             out = unit(out - to * dot(out, to), ahead);
+            // A folded leg may spin about the line from hip to foot from one frame to the next; a real one takes its time.
+            V& was = h.knee[side];
+            const V old = was - to * dot(was, to);
+            if (h.have > 1 && length(old) > .2f) {
+                const V side_ = cross(to, unit(old));
+                const float a = std::atan2(dot(out, side_), dot(out, unit(old))), most = 11 * dt, go = std::clamp(a * approach(dt, .025f), -most, most);
+                out = unit(unit(old) * std::cos(go) + side_ * std::sin(go));
+            }
+            was = out;
             const float c = std::clamp((l1 * l1 + want * want - l2 * l2) / (2 * l1 * want), -1.f, 1.f);
             const V k = hip + to * (l1 * c) + out * (l1 * std::sqrt(std::max(0.f, 1 - c * c)));
             const V a = hip + to * want;
-            r[thigh] = unit(between(turn(swing, knee - hip), k - hip) * swing * r[thigh]);
-            r[shin] = unit(between(turn(swing, ankle - knee), a - k) * swing * r[shin]);
+            // Both bones turn about the knee's own axis. The shortest way from where they were would flip a shin over when it is folded.
+            const V axis = cross(to, out);
+            const auto lay = [&](int part, V from, V along, float twist) {
+                const V d = unit(from, {0, -1, 0}), e = unit(along, {0, -1, 0});
+                const V x = unit(cross(d, turn(p.q[part], {0, 0, 1})), {1, 0, 0});
+                const Q goal = between(d, e);
+                const V x1 = turn(goal, x);
+                const float a = std::atan2(dot(cross(x1, axis), e), dot(x1, axis));
+                r[part] = unit(rotation(e * (a + twist)) * goal * r[part]);
+            };
+            const V d = unit(ankle - knee, {0, -1, 0}), x0 = unit(cross(unit(knee - hip, {0, -1, 0}), turn(p.q[thigh], {0, 0, 1})), {1, 0, 0});
+            const V x1 = unit(x0 - d * dot(x0, d), {1, 0, 0}), x2 = unit(cross(d, turn(p.q[shin], {0, 0, 1})), {1, 0, 0});
+            const float twist = .3f * std::tanh(std::atan2(dot(cross(x1, x2), d), dot(x1, x2)) / .3f);    // the little a shin turns in the knee
+            lay(thigh, knee - hip, k - hip, 0);
+            lay(shin, ankle - knee, a - k, twist);
             put_part(thigh); put_part(shin); put_part(foot);
         }
         std::vector<Mat34> world(b.nodes.size());
@@ -855,7 +977,7 @@ void HeroPerformer::step(const GuestRam& s) {
         if (!(t.tick > 1e-3f) || !(t.tick < 1)) t.tick = 1 / 30.f;
         char name[33] = {};
         std::memcpy(name, s.ptr(seqs + uint32_t(seq) * 0x30), 32);
-        const HeroTree body{s.u32(rec + 0x0C), list, unsigned(count), int(cls), colour};
+        const HeroTree body{s.u32(rec + 0x0C), list, unsigned(count), int(cls), colour, s.u32(rec + 0x638)};
         play(s, k, body, t, name);
     }
 }

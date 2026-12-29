@@ -28,6 +28,7 @@
         if(presenter){const auto d=presenter->display();env.refresh_hz=d.refresh_hz;env.gpu_name=d.adapter;}
 #endif
         if(env.refresh_hz<=0)if(const SDL_DisplayMode *mode=SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)))env.refresh_hz=mode->refresh_rate;
+        {uint32_t ow=0,oh=0;window_pixels(ow,oh,settings.window_mode=="borderless");env.output_width=int(ow);env.output_height=int(oh);}
         env.ray_tracing=pc_menu_ray_tracing_status().available;
         // Cap the probe ceiling by classified GPU tier so Low/Mid GPUs never stall compiling/running High/RT shaders.
 #ifdef _WIN32
@@ -114,8 +115,12 @@
         }
         const QualityResult r=autodetect->result();
         autodetect.reset();autodetect_requested=false;
-        PcSettings next=pc_menu_preview_settings(settings,r.settings);
-        next.aa_mode=r.aa_mode;next.scene_source=r.settings.scene_source;next.quality_source="detected";
+        PcSettings next=settings;
+        if(r.settings.scene_source)leave_arcade_original(next,settings);
+        next=pc_menu_preview_settings(next,r.settings);
+        next.aa_mode=r.aa_mode;next.scene_source=r.settings.scene_source;
+        next.interpolation=r.settings.interpolation;next.internal_scale=r.settings.internal_scale;
+        next.quality_source="detected";
         std::string failure;
         const bool saved=menu&&menu->apply_and_save(next,failure);
         if(!saved){

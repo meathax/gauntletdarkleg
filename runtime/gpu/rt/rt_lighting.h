@@ -579,7 +579,8 @@ public:
         const uint32_t zero4[12] = {};
         cmd->SetComputeRoot32BitConstants(1, 12, zero4, 0);
         const bool restir_on = restir_ && cb.pt0[0] > 0.5f;
-        const RestirConfig rcfg = restir_on ? restir_config(pt_tier_, pt_budget_) : RestirConfig{};
+        RestirConfig rcfg = restir_on ? restir_config(pt_tier_, pt_budget_) : RestirConfig{};
+        if (cb.counts[3] <= 0.5f) rcfg.gi = false;
         // Prepare read/write texture states ahead of CSLightGrid/CSCacheUpdate (which touch only buffers) so no extra
         // pipeline stall sits between cache_update and CSTrace.
         {
@@ -938,16 +939,14 @@ private:
         default: return 0;
         }
     }
-    // Compact target formats where alpha / extra channels fit in 32 bits: halves VRAM & cache bandwidth across temporal/atrous/composite
-    // The filtered reflection is shown as it is (a mirror image on water, ice, metal), not multiplied by an albedo like the
-    // other signals: R11G11B10 (6/6/5 mantissa bits) bands and shifts the hue of dark blues and greens, so the High / Ultra
-    // tiers, high reflections and path tracing keep RGBA16F there (refl_full_, ensure_targets); lower tiers keep the compact
-    // format (about 0.05 ms at 4K). The shaders write alpha 1 and mark validity in rgb > 0, which both formats hold.
+    // Compact target formats where alpha / extra channels fit in 32 bits: halves VRAM & cache bandwidth across temporal/atrous/composite.
+    // Filtered reflections always keep RGBA16F: R11G11B10 bands dark blues/greens, and switching target formats live would
+    // overwrite descriptors in the shared shader-visible heap while in-flight GPU work still reads them.
     DXGI_FORMAT target_format(int i) const {
         if (i == kRrSpecular || i == kRawShTint) return DXGI_FORMAT_R8G8B8A8_UNORM;
         if (i == kRawSa) return DXGI_FORMAT_R16G16_FLOAT;
         if (i == kHistSa0 || i == kHistSa1 || i == kFiltSaA || i == kFiltSaB || i == kZn0 || i == kZn1) return DXGI_FORMAT_R32_UINT;
-        if (i == kFiltReflA || i == kFiltReflB) return refl_full_ ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R11G11B10_FLOAT;
+        if (i == kFiltReflA || i == kFiltReflB) return DXGI_FORMAT_R16G16B16A16_FLOAT;
         if (i == kRawGe || i == kHistGe0 || i == kHistGe1 || i == kFiltDlB || i == kFiltGiA || i == kFiltGiB) return DXGI_FORMAT_R11G11B10_FLOAT;
         return DXGI_FORMAT_R16G16B16A16_FLOAT;
     }
@@ -975,18 +974,10 @@ private:
         s.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         dev_->CreateShaderResourceView(nullptr, &s, cpu(first_ + kSrvBase + i));
     }
-    // creates the targets this frame needs; new history targets start without history
+        // creates the targets this frame needs; new history targets start without history
     void ensure_targets(const Params& p) {
         const bool need[6] = {true, (pt_enabled_ && p.pt_level > 0) || p.gi_level > 0, p.external_denoiser, p.atmosphere > 0.0f,
                               p.rt_reflections > 0, p.translucent_shadows > 0 && p.rgb_translucent_shadows};   // (with the option, not with the first translucent caster: no allocation in play)
-        // reflection filter precision follows the tier (target_format): a change remakes both targets; the old ones may still be
-        // read by the frame in flight on the other context, so they are released with this context's next reuse
-        const bool refl_full = p.level >= kHigh || p.rt_reflections >= 2 || (pt_enabled_ && p.pt_level > 0);
-        if (refl_full != refl_full_) {
-            refl_full_ = refl_full;
-            for (int i : {kFiltReflA, kFiltReflB})
-                if (tex_[i]) { c_->dead.push_back(std::move(tex_[i])); tex_[i] = {}; null_target(i); }
-        }
         for (int i = 0; i < kTexCount; ++i) {
             const int set = target_set(i);
             if (tex_[i] || !need[set]) continue;
@@ -1452,9 +1443,9 @@ private:
         const int bq = std::clamp(p.bounce_quality, 0, 4);
         if (bq == 0) {
             cb.counts[1] = 0.0f;
-            // no bounce term at all on the ray-traced GI tiers: a bounce channel without samples read as "no bounced light"
-            // and pulled the ambient down to the lower bound (gi_ref[1]): off looked darker than RTGI off
-            if (pt == 0) cb.counts[3] = 0.0f;
+            // no bounce term at all when bounce quality is off (on both RTGI and path tracing): a bounce channel without
+            // samples reads as "no bounced light" and pulls the ambient down to the lower bound (gi_ref[1]).
+            cb.counts[3] = 0.0f;
         }
         else if (bq == 1 || bq == 4) cb.counts[1] = std::min(cb.counts[1], 1.0f);
         else if (bq == 2) cb.counts[1] = std::min(cb.counts[1], 2.0f);
@@ -1573,7 +1564,7 @@ private:
     int shadow_lights_ = kDefaultShadowLights;   // Params::shadow_lights of this frame (clamped)
     Ref<ID3D12Resource> tex_[kTexCount];
     D3D12_RESOURCE_STATES tex_state_[kTexCount] = {};
-    bool refl_full_ = false;     // reflection filter targets in RGBA16F (target_format); set per tier by ensure_targets
+    // reflection filter targets always use RGBA16F (target_format) to avoid live format/descriptor swaps
     bool gi_rest_ = false;       // conservative bounce: this frame traces no diffuse bounce (fill_constants)
     bool gi_atrous_two_ = false; // conservative bounce: the bounce channel gets two a-trous passes
     Ref<ID3D12QueryHeap> qheap_;

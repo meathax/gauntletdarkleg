@@ -34,6 +34,8 @@
 #endif
 namespace gdl::textures {
 inline std::atomic<bool> enabled{[] { const char* p=std::getenv("GDL_HD_TEXTURES"); return !(p&&std::string(p)=="0"); }()};
+// Redrawn outfits of the playable heroes (settings character_models): off keeps the arcade's, even with the other packs on.
+inline std::atomic<bool> characters_enabled{[] { const char* p=std::getenv("GDL_HD_HEROES"); return !(p&&(std::string(p)=="0"||std::string(p)=="arcade")); }()};
 inline std::atomic<bool> hud_enabled{[] { const char* p=std::getenv("GDL_HD_HUD"); return !(p&&std::string(p)=="0"); }()};
 inline std::atomic<uint64_t> revision{1},world_revision{1},hud_revision{1},hits{0},misses{0},hud_hits{0};
 inline std::mutex path_mutex;
@@ -63,13 +65,15 @@ inline std::filesystem::path pack_path(bool hud=false) {
     std::error_code ec;
     if(std::filesystem::is_regular_file(folder/"index.txt",ec))return folder;
     std::ifstream in(folder/"CURRENT");std::string name;std::getline(in,name);
-    if(name.empty()||name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_.")!=std::string::npos)return {};
+    if(!name.empty()&&name.back()=='\r')name.pop_back();
+    if(name.empty()||name=="."||name==".."||name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_.")!=std::string::npos)return {};
     const auto p=folder/name;
     return std::filesystem::is_regular_file(p/"index.txt",ec)?p:std::filesystem::path();
 }
 inline bool available() { return !pack_path().empty(); }
 inline void set_folder(const std::filesystem::path& folder) { std::lock_guard lock(path_mutex); root=folder; ++world_revision; ++revision; }
 inline void select(bool value) { if(enabled.exchange(value)!=value){++world_revision;++revision;} }
+inline void select_characters(bool value) { if(characters_enabled.exchange(value)!=value){++world_revision;++revision;} }
 inline void select_hud(bool value) { if(hud_enabled.exchange(value)!=value){++hud_revision;++revision;} }
 inline std::string identity(const uint8_t* rgba,uint32_t w,uint32_t h) {
     uint64_t hash=14695981039346656037ull;
@@ -142,8 +146,10 @@ inline std::shared_ptr<const Index> monster_index() {
         auto next=std::make_shared<Index>();
         next->revision=rev;next->pack=texture_folder("character_textures")/"monsters";
         std::error_code ec;std::vector<std::filesystem::path> packs;
-        for(std::filesystem::directory_iterator it(next->pack,ec),end;!ec&&it!=end;it.increment(ec))
-            if(it->is_directory(ec))packs.push_back(it->path());
+        for(std::filesystem::directory_iterator it(next->pack,ec),end;!ec&&it!=end;it.increment(ec)) {
+            std::error_code entry_ec;
+            if(it->is_directory(entry_ec)&&!entry_ec)packs.push_back(it->path());
+        }
         std::sort(packs.begin(),packs.end(),[](const auto& a,const auto& b){return a.filename().generic_u8string()<b.filename().generic_u8string();});
         for(const auto& folder:packs){
             const auto one=read_index(folder,rev);
@@ -205,19 +211,20 @@ inline bool replacement_key(const std::string& key,uint32_t w,uint32_t h,std::ve
         Wic(){HRESULT hr=CoInitializeEx(nullptr,COINIT_MULTITHREADED);com=SUCCEEDED(hr);CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory));}
         ~Wic(){if(factory)factory->Release();if(com)CoUninitialize();}
     };
-    thread_local Wic wic;if(!wic.factory)return false;
+    // Release the factory on the decoding thread before its COM apartment
+    // goes away. A TLS destructor can run after Windows tears down WIC.
+    Wic wic;if(!wic.factory)return false;
     IWICBitmapDecoder* dec=nullptr;IWICBitmapFrameDecode* frame=nullptr;IWICFormatConverter* conv=nullptr;
     HRESULT hr=wic.factory->CreateDecoderFromFilename(file.c_str(),nullptr,GENERIC_READ,WICDecodeMetadataCacheOnLoad,&dec);
     if(SUCCEEDED(hr))hr=dec->GetFrame(0,&frame);
     UINT rw=0,rh=0;if(SUCCEEDED(hr))hr=frame->GetSize(&rw,&rh);
     const uint32_t factor=scale&&rw==w*8&&rh==h*8?8u:4u;
     if(SUCCEEDED(hr)&&(rw!=w*factor||rh!=h*factor))hr=E_INVALIDARG;
-    if(SUCCEEDED(hr)&&scale)*scale=factor;
     if(SUCCEEDED(hr))hr=wic.factory->CreateFormatConverter(&conv);
     if(SUCCEEDED(hr))hr=conv->Initialize(frame,GUID_WICPixelFormat32bppRGBA,WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom);
     if(SUCCEEDED(hr)){result.resize(size_t(rw)*rh*4);hr=conv->CopyPixels(nullptr,rw*4,UINT(result.size()),result.data());}
     if(conv)conv->Release();if(frame)frame->Release();if(dec)dec->Release();
-    if(SUCCEEDED(hr))return active();
+    if(SUCCEEDED(hr)){if(scale)*scale=factor;return active();}
     if(!hud)++misses;
 #elif !defined(GDL_TEXTURE_WEBP)
     (void)key;(void)result;(void)hud;(void)scale;
@@ -228,6 +235,7 @@ inline bool replacement_key(const std::string& key,uint32_t w,uint32_t h,std::ve
 inline bool replacement(const uint8_t* rgba,uint32_t w,uint32_t h,std::vector<uint8_t>& result,bool hud=false,
                         uint32_t* scale=nullptr,const std::string& character_model={}) {
     if(!(hud?hud_enabled:enabled).load()||!w||!h||w>256||h>256)return false;
+    if(!hud&&!character_model.empty()&&!characters_enabled.load())return false;
     const auto key = identity(rgba,w,h);
     if (!character_model.empty() && !hud) {
         const auto pack=character_index(character_model);

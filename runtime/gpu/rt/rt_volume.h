@@ -707,7 +707,7 @@ public:
         std::memset(c.water_box, 0, sizeof(CbFog) - offsetof(CbFog, water_box));
         const FogLook& look = fp.look;
         const float n = static_cast<float>(fog_n_);
-        c.lf[0] = static_cast<float>(fp.level); c.lf[1] = hist ? 1.0f : 8.0f; c.lf[2] = std::clamp(fp.dt, 0.0f, 0.05f); c.lf[3] = maps_hist ? 0.0f : 1.0f;
+        c.lf[0] = static_cast<float>(fp.level); c.lf[1] = hist ? 1.0f : 3.0f; c.lf[2] = std::clamp(fp.dt, 0.0f, 0.05f); c.lf[3] = maps_hist ? 0.0f : 1.0f;
         c.map[0] = cell; c.map[1] = n; c.map[2] = 1.0f / n; c.map[3] = fog_base_y_;
         c.org[0] = static_cast<float>(org[0]); c.org[1] = static_cast<float>(org[1]);
         c.org[2] = static_cast<float>(fog_org_[0]); c.org[3] = static_cast<float>(fog_org_[1]);
@@ -961,7 +961,7 @@ public:
             list->SetPipelineState(fog_map_.get());
             map_pass(0, 0, kFogScratchA, kFogScratchA);
             list->SetPipelineState(fog_splat_[ms].get());
-            list->Dispatch((win_span(p.window[0], p.window[2]) + 7u) / 8u, (win_span(p.window[1], p.window[3]) + 7u) / 8u, 1);
+            list->Dispatch((win_span(p.window[0], p.window[2]) + 15u) / 16u, (win_span(p.window[1], p.window[3]) + 15u) / 16u, 1);
             ID3D12Resource* rs[2] = {fog_acc_.get(), fog_scratch_[1].get()};
             uav_barriers(list, rs, 2);
         }
@@ -1034,13 +1034,14 @@ public:
         fog_recorded_[ring] = true;
         // back to the states the next frame starts from; the flow textures change roles
         {
-            D3D12_RESOURCE_BARRIER b[5]{};
+            D3D12_RESOURCE_BARRIER b[6]{};
             b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b[0].Transition = {fog_level_.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kSr, kUav};
             b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b[1].Transition = {fog_scene_.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kSr, kUav};
             b[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b[2].Transition = {fog_bright_.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kSr, kUav};
             b[3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b[3].Transition = {fog_flow_[fprev].get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kSr, kUav};
             b[4].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b[4].Transition = {fog_scratch_[0].get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kSr, kUav};
-            list->ResourceBarrier(5, b);
+            b[5].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; b[5].UAV.pResource = fog_scratch_[1].get();
+            list->ResourceBarrier(6, b);
         }
         fog_flow_cur_ = fprev;
         fog_org_[0] = org[0]; fog_org_[1] = org[1];

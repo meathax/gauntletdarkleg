@@ -135,6 +135,7 @@ struct SkyFrame {
     bool has_focus = false;             // the players' centroid (world x, z) is known (focus_xz)
     float focus_xz[2] = {};
     float panorama = 0.0f;              // test hook (GDL_SCENE_SKY_PANORAMA): every pixel shows the sky, rays lifted by this much
+    float max_dist = 0.0f;              // conservative upper bound on drawn opaque geometry distance from eye (0 = unknown)
     weather::Kind weather_kind = weather::kDry;
     float weather_strength = 0.0f;
     float lightning = 0.0f;
@@ -152,32 +153,40 @@ public:
             ID3D12DescriptorHeap* heap = nullptr, uint32_t heap_base = 0)
         : dev_(device), msaa_(msaa), quality_(quality), w_(width), h_(height), cache_(std::move(cache_dir)), heap_(heap), base_(heap_base) {
         dev_->AddRef();
-        use_depth_ = (msaa_ == 1) && !std::getenv("GDL_SCENE_SKY_PANORAMA");
-        void_tw_ = std::max(1u, (w_ + 63u) / 64u);
-        void_th_ = std::max(1u, (h_ + 63u) / 64u);
-        mask_me_ = std::max(1u, (w_ + 127u) / 128u);
-        half_ = quality_ > 1 && heap_ && !std::getenv("GDL_SCENE_SKY_CLOUD_FULL") && half_supported();
-        if (const char* s = std::getenv("GDL_SCENE_SKY_CLOUD_STEPS")) steps_ = std::clamp(std::atoi(s), 2, 12);
-        build_root();
-        create_pipelines();
-        // the table, the void tiles, then the open-void bit mask of the edge searches (sky_open_void in scene_sky_shaders.h):
-        // h_ rows of surface bits and h_ rows of open bits, mask_me_ float4 (128 pixels) per row
-        D3D12_RESOURCE_DESC d = buffer((kLutEntries + void_tw_ * void_th_ + 2u * mask_me_ * h_) * 16);
-        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        lut_ = create(d, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, "sky table");
-        for (Ctx& c : ctx_) {
-            c.cb = create(buffer(kCbStride * 2), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, "sky constants");
-            void* p = nullptr;
-            check(c.cb->Map(0, nullptr, &p), "Map");
-            c.cb_p = static_cast<uint8_t*>(p);
-            c.readback = create(buffer(kLutEntries * 16 + 64), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, "sky readback");
+        try {
+            // The read-only DSV also partitions a mixed MSAA pixel into sky and surface samples.
+            use_depth_ = !std::getenv("GDL_SCENE_SKY_PANORAMA");
+            void_tw_ = std::max(1u, (w_ + 63u) / 64u);
+            void_th_ = std::max(1u, (h_ + 63u) / 64u);
+            mask_me_ = std::max(1u, (w_ + 127u) / 128u);
+            half_ = quality_ > 1 && heap_ && !std::getenv("GDL_SCENE_SKY_CLOUD_FULL") && half_supported();
+            if (const char* s = std::getenv("GDL_SCENE_SKY_CLOUD_STEPS")) steps_ = std::clamp(std::atoi(s), 2, 12);
+            build_root();
+            create_pipelines();
+            // the table, the void tiles, then the open-void bit mask of the edge searches (sky_open_void in scene_sky_shaders.h):
+            // h_ rows of surface bits and h_ rows of open bits, mask_me_ float4 (128 pixels) per row
+            // The last 256 KiB hold the static cloud-cell points (wb_cell_base in the sky shader).
+            D3D12_RESOURCE_DESC d = buffer((kLutEntries + void_tw_ * void_th_ + 2u * mask_me_ * h_ + 128u * 128u) * 16);
+            d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            lut_ = create(d, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, "sky table");
+            for (Ctx& c : ctx_) {
+                c.cb = create(buffer(kCbStride * 2), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, "sky constants");
+                void* p = nullptr;
+                check(c.cb->Map(0, nullptr, &p), "Map");
+                c.cb_p = static_cast<uint8_t*>(p);
+                c.readback = create(buffer(kLutEntries * 16 + 64), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, "sky readback");
+            }
+            D3D12_QUERY_HEAP_DESC qd{};
+            qd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qd.Count = 8;
+            if (FAILED(dev_->CreateQueryHeap(&qd, __uuidof(ID3D12QueryHeap), reinterpret_cast<void**>(&query_)))) query_ = nullptr;
+        } catch (...) {
+            release_all();
+            throw;
         }
-        D3D12_QUERY_HEAP_DESC qd{};
-        qd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qd.Count = 8;
-        if (FAILED(dev_->CreateQueryHeap(&qd, __uuidof(ID3D12QueryHeap), reinterpret_cast<void**>(&query_)))) query_ = nullptr;
     }
-    ~SkyPass() {
-        for (Ctx& c : ctx_) { rel(c.cb); rel(c.readback); }
+    ~SkyPass() { release_all(); }
+    void release_all() {
+        for (Ctx& c : ctx_) { rel(c.cb); rel(c.readback); c.cb_p = nullptr; }
         rel(lut_); rel(query_);
         rel(cur0_); rel(cur1_); rel(hist0_[0]); rel(hist0_[1]); rel(hist1_[0]); rel(hist1_[1]);
         rel(pso_cmarch_); rel(pso_cres_); rel(root_march_); rel(root_resolve_);
@@ -214,7 +223,7 @@ public:
     // A level change (or any cut that makes the measured table wrong): the next measurement replaces the table outright, tables
     // recorded before this call are never handed out again (frames in flight would bring the old level's sky back for a few frames),
     // and the cloud history starts afresh.
-    void reset_history() { reset_ = true; ++epoch_; hist_valid_ = false; prev_valid_ = false; sky_hold_ = 0; }
+    void reset_history() { reset_ = true; ++epoch_; hist_valid_ = false; prev_valid_ = false; sky_hold_ = 0; frame_ = 0; }
     // split screen pane switch: only the cloud history belongs to the other camera. The epoch stays, or read_back would
     // reject every table for as long as two panes are drawn (no sky table, so no cloud deck and no void facts)
     void reset_pane_history() { reset_ = true; hist_valid_ = false; prev_valid_ = false; }
@@ -424,11 +433,37 @@ public:
         cloud_run_ = deck_run || high_run;
         if (half_) { k.cloud[0] = deck_run ? 1.0f : 0.0f; k.dbg[1] = high_run ? 1.0f : 0.0f; std::memcpy(x.cb_p, &k, sizeof k); }   // dbg.y: the sky pixels read the half-resolution clouds
         cur_k_ = k;
+        max_dist_ = f.max_dist;
         if (cloud_run_) prepare_clouds(x, k, ref);
     }
     bool wants_background() const { return bg_wanted_; }
     // the sky decks' world below replaces the cloud-sea cards this frame (SceneRenderer: sky_skips_object)
     bool deck_world_below() const { return deck_world_below_; }
+    bool wants_aerial_empty() const { return cur_k_.dbg[0] != 0.0f || cur_k_.flags[1] >= 0.25f || cur_k_.edge[1] > 0.0f; }
+    bool wants_aerial_surface() const {
+        if (cur_k_.dbg[0] != 0.0f) return false;
+        static const bool debug_view = std::getenv("GDL_SCENE_SKY_VIEW") != nullptr;
+        if (debug_view) return true;
+        if (cur_k_.edge[0] > 0.0f || (cur_k_.frame[3] > 1.5f && cur_k_.cloud[0] > 0.5f) || deck_world_below_) return true;
+        const bool has_haze = cur_k_.haze[0] > 0.0f && cur_k_.haze[3] > 0.0f;
+        const bool has_hcloud = cur_k_.hcl[0] > 0.5f && cur_k_.hcl2[2] > 0.0f;
+        if (!has_haze && !has_hcloud && cur_k_.flags[0] <= 0.0f) return false;
+        if (max_dist_ > 0.0f) {
+            float d_min = 1e30f;
+            if (has_haze) d_min = std::min(d_min, cur_k_.haze_tint[3]);
+            if (cur_k_.flags[2] > 0.0f || has_hcloud) d_min = std::min(d_min, cur_k_.backdrop[0]);
+            if (max_dist_ <= d_min) return false;
+        }
+        return has_haze || has_hcloud || cur_k_.flags[2] > 0.0f;
+    }
+    bool needs_colour_copy() const {
+        if (cur_k_.edge[0] > 0.0f || cur_k_.edge[1] > 0.0f || wants_aerial_surface()) return true;
+        if (max_dist_ > 0.0f && max_dist_ < cur_k_.backdrop[0]) return false;
+        return cur_k_.flags[0] > 0.0f;
+    }
+    bool wants_aerial() const {
+        return wants_aerial_empty() || wants_aerial_surface() || needs_colour_copy() || cur_k_.flags[0] > 0.0f || (half_ && cloud_run_);
+    }
 
     // After the clear, before any object: the sky where the level paints nothing. colour_rtv bound by the caller.
     void background(ID3D12GraphicsCommandList* cmd, unsigned c, ID3D12DescriptorHeap* heap, D3D12_GPU_DESCRIPTOR_HANDLE colour_copy,
@@ -461,7 +496,11 @@ public:
         cmd->SetComputeRoot32BitConstant(5, reset_ ? 1u : 0u, 0);
         reset_ = false;
         cmd->SetPipelineState(pso_measure_);
-        cmd->Dispatch(1, 1, 1);
+        // Group zero measures the scene. The remaining groups populate an
+        // immutable table once, before the first aerial pass on a sky deck.
+        const bool init_cells = !cells_ready_ && cur_k_.landp[0] >= 2.5f && cur_k_.landp[0] < 3.5f;
+        cmd->Dispatch(init_cells ? 65u : 1u, 1, 1);
+        cells_ready_ |= init_cells;
         if (cur_k_.edge[0] > 0.0f) {
             D3D12_RESOURCE_BARRIER ub{};
             ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; ub.UAV.pResource = lut_;
@@ -477,7 +516,7 @@ public:
             // the open-void bits the edge searches of the surface pass read (one bit per pixel in place of nine depth reads per tap)
             cmd->ResourceBarrier(1, &ub);
             cmd->SetPipelineState(pso_void_bits_);
-            cmd->Dispatch((mask_me_ + 7u) / 8u, (h_ + 7u) / 8u, 1);
+            cmd->Dispatch(mask_me_, (h_ + 7u) / 8u, 1);   // one group packs 128 x 8 pixels
             cmd->ResourceBarrier(1, &ub);
             cmd->SetPipelineState(pso_void_open_);
             cmd->Dispatch((mask_me_ + 7u) / 8u, (h_ + 7u) / 8u, 1);
@@ -489,12 +528,12 @@ public:
         bind(cmd, x, heap, colour_copy, depth);
         if (half_) cmd->SetGraphicsRootDescriptorTable(6, gpu_handle(final_ ? kDescFinal1 : kDescFinal0));
         cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        if (cur_k_.dbg[0] != 0.0f || cur_k_.flags[1] >= 0.25f || cur_k_.edge[1] > 0.0f) {
+        if (wants_aerial_empty()) {
             cmd->SetPipelineState(pso_air_);
             cmd->DrawInstanced(3, 1, 0, 0);
         }
         // the second half of the pass (scene_sky_shaders.h): pso_air_ drew the empty pixels, pso_air_s_ draws the surfaces
-        if (cur_k_.dbg[0] == 0.0f) {
+        if (wants_aerial_surface()) {
             cmd->SetPipelineState(pso_air_s_);
             cmd->DrawInstanced(3, 1, 0, 0);
         }
@@ -906,6 +945,7 @@ private:
     ID3D12PipelineState *pso_void_scan_ = nullptr, *pso_void_dist_ = nullptr;
     ID3D12PipelineState *pso_void_bits_ = nullptr, *pso_void_open_ = nullptr;   // open-void bit mask (sky_open_void)
     uint32_t mask_me_ = 1;                                                      // its float4 elements per row
+    bool cells_ready_ = false;
     bool use_depth_ = false;
     uint32_t void_tw_ = 1, void_th_ = 1;
     // half-resolution clouds
@@ -927,6 +967,7 @@ private:
     bool reset_ = true, bg_wanted_ = false;
     SkyRealm realm_{};
     bool deck_world_below_ = false;
+    float max_dist_ = 0.0f;
     int sky_hold_ = 0;
     uint32_t epoch_ = 0;
     Ctx ctx_[kFrameContexts];

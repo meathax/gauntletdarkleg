@@ -1,5 +1,6 @@
 // Host-only audio enhancement; see audio_enhance.h and docs/AUDIO_ENHANCEMENTS.md.
 #include "audio_enhance.h"
+#include "audio_remaster.h"
 #include "audio_stems_dsp.h"
 #include "dcs_stems.h"
 #include <algorithm>
@@ -7,6 +8,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <memory>
 #include <stdexcept>
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
 #include <immintrin.h>
@@ -107,6 +109,8 @@ public:
         start = 0;
         pos = kHalf;
     }
+    // Source samples from the next input sample to the next output frame (negative: the kernel's delay).
+    double lead() const { return hist[0].empty() ? 0.0 : pos - double(hist[0].size() - start); }
     void sync_silent(const Resampler &ref) {
         if (ref.hist[0].empty()) { reset(); return; }
         const size_t n = ref.hist[0].size() - ref.start;
@@ -549,7 +553,8 @@ struct Limiter {   // look-ahead peak limiter, linked over all channels (flat ri
 
 // ---------------------------------------------------------------------------
 AudioEnhanceOptions AudioEnhanceOptions::from_settings(const std::string &rs, const std::string &dy, const std::string &sp, const std::string &rv,
-                                                       const std::string &mu, const std::string &vo, const std::string &du) {
+                                                       const std::string &mu, const std::string &vo, const std::string &du,
+                                                       const std::string &fx) {
     AudioEnhanceOptions o;
     if (rs == "standard") o.resampler = Resampler::Standard; else if (rs == "high_quality") o.resampler = Resampler::HighQuality;
     else throw std::invalid_argument("unknown audio_resampler: " + rs);
@@ -567,17 +572,20 @@ AudioEnhanceOptions AudioEnhanceOptions::from_settings(const std::string &rs, co
     else throw std::invalid_argument("unknown audio_voice: " + vo);
     if (du == "off") o.ducking = Ducking::Off; else if (du == "on") o.ducking = Ducking::On;
     else throw std::invalid_argument("unknown audio_ducking: " + du);
+    if (fx == "original") o.effects = Effects::Original; else if (fx == "enhanced") o.effects = Effects::Enhanced;
+    else throw std::invalid_argument("unknown audio_effects: " + fx);
     return o;
 }
 uint64_t AudioEnhanceOptions::pack() const {
     return uint64_t(resampler) | uint64_t(dynamics) << 8 | uint64_t(spatial) << 16 | uint64_t(reverb) << 24 |
-           uint64_t(music) << 32 | uint64_t(voice) << 40 | uint64_t(ducking) << 48;
+           uint64_t(music) << 32 | uint64_t(voice) << 40 | uint64_t(ducking) << 48 | uint64_t(effects) << 56;
 }
 AudioEnhanceOptions AudioEnhanceOptions::unpack(uint64_t v) {
     AudioEnhanceOptions o;
     o.resampler = Resampler(v & 0xFF); o.dynamics = Dynamics((v >> 8) & 0xFF);
     o.spatial = Spatial((v >> 16) & 0xFF); o.reverb = Reverb((v >> 24) & 0xFF);
     o.music = Music((v >> 32) & 0xFF); o.voice = Voice((v >> 40) & 0xFF); o.ducking = Ducking((v >> 48) & 0xFF);
+    o.effects = Effects((v >> 56) & 0xFF);
     return o;
 }
 namespace {
@@ -607,7 +615,12 @@ struct AudioEnhancer::Impl {
     std::vector<float> rl, rr, stage;
     // Stems (process_stems)
     std::vector<float> ml, mr, vl, vr, effects;
-    stemdsp::MusicChain music; stemdsp::VoiceChain voice; stemdsp::Ducker ducker;
+    stemdsp::VoiceChain voice; stemdsp::Ducker ducker;
+    stemdsp::LiveChain live_effects, live_music, live_voice;
+    std::unique_ptr<MusicRestorer> restorer;   // the level music from the disk (audio_remaster.h), while music is enhanced
+    stemdsp::StemLeak leak; std::vector<float> clean_music, clean_voice;
+    size_t music_rest = 0;                     // output frames the music chain has had nothing to do
+    std::vector<float> music_left;             // the music stem without what the restorer plays
     double stem_rate = 0; uint64_t narrator_seen = 0, voice_seen = 0; double narrator_hold = 0, voice_hold = 0;
     bool was_use_music = false, was_use_voice = false;
     double stem_seconds = 0;
@@ -652,9 +665,14 @@ void AudioEnhancer::configure(const AudioEnhanceOptions &o, unsigned rate, unsig
     // The resamplers hold source-rate history, which stays valid when only the device rate changes (a device switch):
     // they keep it, so the switch does not open a gap in the stream. They restart together, so that their outputs stay
     // sample-aligned, only when the resampler choice or a stem option changes.
-    const bool restart = m.opt.resampler != o.resampler || m.opt.music != o.music || m.opt.voice != o.voice;
+    const bool restart = m.opt.resampler != o.resampler || m.opt.music != o.music || m.opt.voice != o.voice || m.opt.effects != o.effects;
     m.opt = o; m.dev_rate = rate ? rate : 48000; m.dev_channels = channels; m.out_channels = want; m.dither = dither_bits;
-    if (restart) { m.resampler.reset(); m.music_resampler.reset(); m.voice_resampler.reset(); }
+    if (restart) {
+        m.resampler.reset(); m.music_resampler.reset(); m.voice_resampler.reset();
+        m.leak.reset(); m.was_use_music = false; m.was_use_voice = false;
+        if (o.music == AudioEnhanceOptions::Music::Original) m.restorer.reset();
+        else if (m.restorer) m.restorer->reset();
+    }
     if (!same) { m.proc_rate = 0; m.stem_rate = 0; }
 }
 unsigned AudioEnhancer::output_channels() const { return impl->out_channels; }
@@ -665,8 +683,16 @@ unsigned AudioEnhancer::latency_frames() const {
     return unsigned(std::lround(rs)) + impl->limiter.look - 1;
 }
 const AudioEnhanceOptions &AudioEnhancer::options() const { return impl->opt; }
-AudioEnhanceStats AudioEnhancer::stats() const { return impl->stats; }
-void AudioEnhancer::reset() { impl->resampler.reset(); impl->music_resampler.reset(); impl->voice_resampler.reset(); impl->proc_rate = 0; impl->stem_rate = 0; impl->was_use_music = false; impl->was_use_voice = false; }
+AudioEnhanceStats AudioEnhancer::stats() const {
+    auto s = impl->stats;
+    if (impl->restorer) {
+        const auto r = impl->restorer->stats();
+        s.music_blocks = r.blocks; s.music_replaced = r.replaced; s.music_searches = r.searches; s.music_locks = r.locks; s.music_losses = r.losses;
+    }
+    return s;
+}
+bool AudioEnhancer::wait_background(double seconds) const { return !impl->restorer || impl->restorer->wait_idle(seconds); }
+void AudioEnhancer::reset() { impl->resampler.reset(); impl->music_resampler.reset(); impl->voice_resampler.reset(); impl->proc_rate = 0; impl->stem_rate = 0; impl->was_use_music = false; impl->was_use_voice = false; impl->leak.reset(); if (impl->restorer) impl->restorer->reset(); }
 
 void AudioEnhancer::process(const float *in, size_t frames, double src_rate, float gain_db, std::vector<float> &out) {
     process_stems(in, nullptr, nullptr, frames, src_rate, gain_db, out);
@@ -697,19 +723,26 @@ void AudioEnhancer::process_stems(const float *in, const float *music, const flo
     // 1. Rate: our resampler to the device rate, or stay at the source rate.
     const float *x; size_t n;
     double rate;
-    const bool use_music = music && m.opt.music != AudioEnhanceOptions::Music::Original;
+    const bool better_music = m.opt.music != AudioEnhanceOptions::Music::Original, better_voice = m.opt.voice != AudioEnhanceOptions::Voice::Original;
+    const bool use_music = music && m.opt.wants_music_stem();
     // The voice stem is trusted only while a voice line is (recently) playing: the board adds the same occasional
     // single-block glitch to every stem as to the mix, and that must not drive the voice chain or the ducker. A line
     // started since the last block opens the gate for 6 s (the longest lines are about 5 s); outside it the stem stays
     // in the effects (the sum is unchanged either way).
     const uint64_t vseen = inputs.voice_plays;
     if (vseen != m.voice_seen) { m.voice_seen = vseen; m.voice_hold = 6.0 * src_rate; }
-    const bool use_voice = voice && m.opt.voice != AudioEnhanceOptions::Voice::Original && m.voice_hold > 0;
+    const bool use_voice = voice && m.opt.wants_voice_stem() && m.voice_hold > 0;
+    // Without a music stem (a sound board that could not be doubled) the chain would treat the music too: only where that is wanted.
+    const bool better_effects = m.opt.effects != AudioEnhanceOptions::Effects::Original && (use_music || better_music);
     m.voice_hold = std::max(0.0, m.voice_hold - double(frames));
     if (resamples()) {
         m.rl.clear(); m.rr.clear();
-        if (use_music || use_voice) {
+        if (use_music || use_voice || better_effects) {
             // Effects = mix - stems (exact: the stems are integers of the same board mix); each part is resampled alone.
+            if (use_music && voice) {
+                m.clean_music.assign(music, music + frames * 2); m.clean_voice.assign(voice, voice + frames * 2);
+                if (m.leak.clean(m.clean_music.data(), m.clean_voice.data(), frames)) { music = m.clean_music.data(); voice = m.clean_voice.data(); }
+            } else m.leak.reset();
             m.effects.resize(frames * 2);
             for (size_t i = 0; i < frames * 2; ++i)
                 m.effects[i] = in[i] - (use_music ? music[i] : 0.0f) - (use_voice ? voice[i] : 0.0f);
@@ -717,38 +750,75 @@ void AudioEnhancer::process_stems(const float *in, const float *music, const flo
             if (use_music && !m.was_use_music) m.music_resampler.sync_silent(m.resampler);
             if (use_voice && !m.was_use_voice) m.voice_resampler.sync_silent(m.resampler);
             m.ml.clear(); m.mr.clear(); m.vl.clear(); m.vr.clear();
+            // The disk's own recording takes the place of the board's quiet copy; only what else the stem holds is left in it.
+            const bool restore = use_music && better_music && std::abs(src_rate - remaster::kTrackRate) < 0.01;
+            const double lead = m.resampler.lead();
+            const float *music_in = music;
+            if (restore) {
+                if (!m.restorer) m.restorer = std::make_unique<MusicRestorer>();
+                m.music_left.assign(music, music + frames * 2);
+                m.restorer->take(m.music_left.data(), frames, m.dev_rate);
+                music_in = m.music_left.data();
+            } else if (m.restorer && m.was_use_music) m.restorer->reset();
             Resampler::process_multi(m.resampler, m.effects.data(), m.rl, m.rr,
-                                     use_music ? &m.music_resampler : nullptr, music, &m.ml, &m.mr,
+                                     use_music ? &m.music_resampler : nullptr, music_in, &m.ml, &m.mr,
                                      use_voice ? &m.voice_resampler : nullptr, voice, &m.vl, &m.vr,
                                      frames, src_rate, m.dev_rate);
             n = m.rl.size(); rate = m.dev_rate;
             if (rate != m.stem_rate) {
                 m.stem_rate = rate;
-                m.music.setup(rate, true, true); m.voice.setup(rate); m.ducker.setup(rate, -4.5f);
+                m.voice.setup(rate); m.ducker.setup(rate, -4.5f);
+                m.live_effects.setup(rate, stemdsp::LiveSound::effects()); m.live_music.setup(rate, stemdsp::LiveSound::music());
+                m.live_voice.setup(rate, stemdsp::LiveSound::voice());
             }
             // A narrator line started since the last block: duck to the full depth for the next 4 s.
             const uint64_t seen = inputs.narrator_plays;
             if (seen != m.narrator_seen) { m.narrator_seen = seen; m.narrator_hold = 4.0 * rate; }
-            const bool duck = m.opt.ducking == AudioEnhanceOptions::Ducking::On && use_voice;
+            if (use_music && better_music) {
+                // Nothing but the restored track plays most of the time: the chain rests once its echoes have died away.
+                const bool rest = std::all_of(m.ml.begin(), m.ml.end(), [](float v) { return v == 0; }) && std::all_of(m.mr.begin(), m.mr.end(), [](float v) { return v == 0; });
+                m.music_rest = rest ? m.music_rest + m.ml.size() : 0;
+                if (double(m.music_rest) < 0.25 * rate) for (size_t i = 0; i < m.ml.size(); ++i) m.live_music.run(m.ml[i], m.mr[i]);
+                if (restore) m.restorer->add(m.ml.data(), m.mr.data(), m.ml.size(), lead);
+            }
+            // Keep the ducker running after voice_hold expires (and even if use_music temporarily drops mid-release)
+            // so its 800 ms release completes smoothly instead of freezing or snapping.
+            const bool duck = m.opt.ducking == AudioEnhanceOptions::Ducking::On && m.opt.wants_voice_stem() && better_voice;
             const float music_gain = g_music_gain.load(std::memory_order_relaxed);
             m.stage.resize(n * 2);
             for (size_t i = 0; i < n; ++i) {
                 float el = m.rl[i], er = m.rr[i];
                 float vol = 0, vor = 0, mul = 0, mur = 0;
-                if (use_voice && i < m.vl.size()) { vol = m.vl[i]; vor = m.vr[i]; m.voice.run(vol, vor); }
+                if (better_effects) m.live_effects.run(el, er);
+                if (use_voice && i < m.vl.size()) {
+                    vol = m.vl[i]; vor = m.vr[i];
+                    if (better_voice) { m.voice.run(vol, vor); m.live_voice.run(vol, vor); }
+                }
+                const float duck_gain = (duck && better_music)
+                    ? m.ducker.run(use_voice ? std::max(std::abs(vol), std::abs(vor)) : 0.0f, m.narrator_hold > 0)
+                    : 1.0f;
                 if (use_music && i < m.ml.size()) {
                     mul = m.ml[i]; mur = m.mr[i];
-                    if (m.opt.music == AudioEnhanceOptions::Music::Enhanced) m.music.run(mul, mur);
-                    if (duck) { const float g = m.ducker.run(std::max(std::abs(vol), std::abs(vor)), m.narrator_hold > 0); mul *= g; mur *= g; }
-                    mul *= music_gain; mur *= music_gain;
+                    if (better_music) {
+                        const float g = duck_gain * music_gain;
+                        mul *= g; mur *= g;
+                    }
                 }
                 if (m.narrator_hold > 0) m.narrator_hold -= 1.0;
                 m.stage[2 * i] = el + mul + vol; m.stage[2 * i + 1] = er + mur + vor;
             }
             x = m.stage.data();
         } else {
+            if (m.restorer && m.was_use_music) m.restorer->reset();   // the stem is gone: its place in the track is looked up again
             m.resampler.process(in, frames, src_rate, m.dev_rate, m.rl, m.rr);
             n = m.rl.size(); rate = m.dev_rate;
+            if (m.stem_rate == rate && m.opt.ducking == AudioEnhanceOptions::Ducking::On &&
+                m.opt.wants_voice_stem() && better_voice && better_music) {
+                for (size_t i = 0; i < n; ++i) {
+                    (void)m.ducker.run(0.0f, m.narrator_hold > 0);
+                    if (m.narrator_hold > 0) m.narrator_hold -= 1.0;
+                }
+            }
             m.stage.resize(n * 2);
             for (size_t i = 0; i < n; ++i) { m.stage[2 * i] = m.rl[i]; m.stage[2 * i + 1] = m.rr[i]; }
             x = m.stage.data();

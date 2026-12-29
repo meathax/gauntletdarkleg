@@ -20,6 +20,8 @@ namespace hero_overlay {
 
 // True while players are choosing on the select screen (UI thread, any frame; also gates select3d).
 bool select_wanted();
+// Bitmask of columns where draw_select renders a compact strip plaque (so select3d can omit its overlapping motto).
+unsigned select_plaque_mask(float ui_scale, bool side_bands, unsigned ai_mask = 0);
 // Inside an ImGui frame. `side_bands`: the arcade picture is a centred 4:3 (aspect "original" or
 // widescreen), so the space beside it is free.
 // `slot_prompts`: per player slot, -1 or the glyph style (0 Xbox, 1 PlayStation, 2 Nintendo) of the controller whose

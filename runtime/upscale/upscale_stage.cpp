@@ -90,8 +90,9 @@ void cameraToFrame(const gdl::gpu::TemporalCamera& c, float aspectFallback, Fram
         f.cameraForward[k] = c.view[8 + k];
     }
     f.nearPlane = c.near_plane;
-    f.fovY = 2.0f * std::atan(1.0f / c.projection[5]);
-    f.aspect = c.projection[5] / c.projection[0];
+    const bool validProj = std::fabs(c.projection[5]) > 1e-6f && std::fabs(c.projection[0]) > 1e-6f;
+    f.fovY = validProj ? 2.0f * std::atan(1.0f / c.projection[5]) : 1.0f;
+    f.aspect = validProj ? (c.projection[5] / c.projection[0]) : aspectFallback;
 }
 
 // Debug (headless): GDL_MOTION_BLUR_DUMP=DIR@first:step:count writes, for count blurred frames starting at the
@@ -284,6 +285,8 @@ struct PresenterStage::Impl {
     std::atomic<bool> blurBuilt{false};
     BlurDump dump;
     double blurSourceTime = -1.0, blurChangeDisplay = 0.0;
+    MotionBlurLevel blurLastLevel = MotionBlurLevel::Off;
+    uint32_t blurLastRenderW = 0, blurLastRenderH = 0, blurLastOutW = 0, blurLastOutH = 0;
     // HUD-free picture and UI layer of the frame being recorded (set_frame_ui), for the device provider
     gdl::gpu::FrameUiInputs lastUi;
     bool haveUi = false;
@@ -563,15 +566,20 @@ GpuImage PresenterStage::evaluate(const FrameTime& time, ID3D12GraphicsCommandLi
     {
         // DLSS active: ask the scene renderer for its noisy ray-traced lighting and guide buffers (rt_guides.h); with
         // fresh guides of this render size the upscaler runs Ray Reconstruction, else Super Resolution / DLAA.
-        const bool dlss = u && !m.upIsCopy && u != m.copy.get() && u->technique() == Technique::Dlss;
-        if (dlss && m.rrAvailable < 0) { std::string why; m.rrAvailable = rayReconstructionAvailable(m.luid, &why) ? 1 : 0; }
-        gdl::rt::request_ray_reconstruction(dlss && m.rrAvailable == 1);
+        // Drive the RR request from whether DLSS is configured so a single held/copy frame does not flip-flop
+        // the scene renderer back to its internal denoiser.
+        const bool dlss_configured = m.up && !m.upIsCopy && m.up->technique() == Technique::Dlss;
+        const bool dlss = dlss_configured && u != m.copy.get() && u == m.up.get();
+        if (dlss_configured && m.rrAvailable < 0) { std::string why; m.rrAvailable = rayReconstructionAvailable(m.luid, &why) ? 1 : 0; }
+        gdl::rt::request_ray_reconstruction(dlss_configured && m.rrAvailable == 1);
         gdl::rt::RrGuides g;
         if (dlss && m.rrAvailable == 1 && gdl::rt::take(g, m.rrSerial) && g.width == in.width && g.height == in.height) {
             r.normals = g.normals; r.normalsState = g.normals_state;
             r.diffuseAlbedo = g.diffuse_albedo; r.diffuseAlbedoState = g.diffuse_state;
             r.specularAlbedo = g.specular_albedo; r.specularAlbedoState = g.specular_state;
             std::memcpy(f.worldToView, g.world_to_view, sizeof f.worldToView);
+        } else if (!dlss_configured || m.rrAvailable != 1) {
+            gdl::rt::take(g, m.rrSerial);   // consume any stale serial so re-enabling DLSS cannot adopt an older renderer's guides
         }
     }
     bool ok = u->evaluate(cmd, r, f);
@@ -612,12 +620,21 @@ GpuImage PresenterStage::evaluate(const FrameTime& time, ID3D12GraphicsCommandLi
         if (!m.blur) { std::lock_guard lock(m.mutex); m.blur = std::move(m.blurPending); }
         if (!m.blur) { m.blurBuilt.store(true); m.blur = std::make_unique<MotionBlur>(m.device); }
         if (m.blur->ready()) {
+            // MotionBlur::ensure() releases tile/output textures and rewrites descriptors in place whenever
+            // level (maxLength -> tile size), render size, or output size changes. Drain in-flight GPU work first.
+            if (m.blurLastRenderW != 0 && (blurLevel != m.blurLastLevel || in.width != m.blurLastRenderW ||
+                                           in.height != m.blurLastRenderH || outW != m.blurLastOutW || outH != m.blurLastOutH)) {
+                m.waitIdle();
+            }
             barrier(cmd, m.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
             outputCurState = kRead;
             MotionBlurFrame mf;
             mf.level = blurLevel; mf.renderW = in.width; mf.renderH = in.height; mf.outW = outW; mf.outH = outH;
             mf.nearPlane = f.nearPlane; mf.frameTimeMs = f.frameTimeMs; mf.frameIndex = f.frameIndex;
             if (ID3D12Resource* blurOut = m.blur->apply(cmd, m.output, in.motion, in.depth, mf)) {
+                m.blurLastLevel = blurLevel;
+                m.blurLastRenderW = in.width; m.blurLastRenderH = in.height;
+                m.blurLastOutW = outW; m.blurLastOutH = outH;
                 shown = blurOut; blurred = true;
                 if (m.dump.wanted(m.st.motionBlurFrames, in.source_time)) {
                     m.dump.lastSourceTime = in.source_time;

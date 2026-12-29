@@ -69,6 +69,38 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
 }
 )hlsl";
 
+// GDL_SELECT3D_TRACE=1: every frame that took this thread more than 3 ms, and when each hero appeared.
+struct Trace {
+    static bool on() { static const bool v = [] { const char* e = std::getenv("GDL_SELECT3D_TRACE"); return e && *e && *e != '0'; }(); return v; }
+    explicit Trace(const Request& r) : rq(r), start(on() ? now_s() : 0), last(start) {}
+    void mark(const char* what) {
+        if (!on()) return;
+        const double t = now_s();
+        char part[48]; std::snprintf(part, sizeof part, " %s %.2f", what, (t - last) * 1000);
+        text += part; last = t;
+    }
+    ~Trace() {
+        if (!on()) return;
+        const double t = now_s();
+        static double began = t;
+        static int was[4] = {-1, -1, -1, -1}, asked[4] = {-1, -1, -1, -1};
+        static double since[4] = {};
+        for (int p = 0; shown && p < 4; ++p) {
+            const int cls = rq.columns[p].pose.cls;
+            if (cls != asked[p]) { asked[p] = cls; since[p] = t; }
+            if (shown[p] != was[p]) {
+                was[p] = shown[p];
+                if (was[p] >= 0) std::fprintf(stderr, "SELECT3D %.3f column %d class %d there after %.0f ms\n", t - began, p + 1, was[p], (t - since[p]) * 1000);
+            }
+        }
+        if (t - start > 0.003) std::fprintf(stderr, "SELECT3D %.3f frame %.2f ms:%s\n", t - began, (t - start) * 1000, text.c_str());
+    }
+    const Request& rq;
+    const int* shown = nullptr;
+    double start, last;
+    std::string text;
+};
+
 class Renderer final : public gpu::OverlayTextureSource {
 public:
     void frame(uint32_t, uint32_t) override {
@@ -94,7 +126,10 @@ public:
             return true;
         } catch (const std::exception& e) { fail(e); return false; }
     }
-    ID3D12Resource* texture(uint64_t id) override { return id == kBandTextureId && shown_ ? out_ : nullptr; }
+    ID3D12Resource* texture(uint64_t id) override {
+        std::lock_guard lock(mutex_);
+        return id == kBandTextureId && shown_ ? out_ : nullptr;
+    }
 
 private:
     void fail(const std::exception& e) {
@@ -144,15 +179,66 @@ private:
         if (fence_->GetCompletedValue() < fence_value_) { fence_->SetEventOnCompletion(fence_value_, event_); WaitForSingleObject(event_, INFINITE); }
     }
     void free_targets() {
-        wait_idle();
-        release(colour_); release(motion_); release(depth_); release(out_); release(readback_);
+        auto old = std::make_shared<Old>();
+        for (auto** r : {&colour_, &motion_, &depth_, &out_, &readback_})
+            if (*r) { old->resources.push_back(*r); *r = nullptr; }
+        for (auto** h : {&rtv_, &dsv_, &srv_})
+            if (*h) { old->resources.push_back(*h); *h = nullptr; }
         iw_ = ih_ = ow_ = oh_ = 0; shown_ = false; out_readable_ = false;
+        if (status_.ready) { status_.ready = false; publish_status(status_); }
+        if (!old->resources.empty()) retire(std::move(old));
+    }
+    // What is finished with goes on a worker: a renderer gives back hundreds of megabytes, which would hold up the picture.
+    struct Old {
+        std::vector<std::future<void>> before;     // renderers let go earlier: they still use the texture source
+        std::unique_ptr<FsysDisk> disk;
+        std::unique_ptr<scene::FsysFileSource> files;
+        std::unique_ptr<scene::TextureSource> textures;
+        std::unique_ptr<HeroStore> store;
+        std::unique_ptr<scene_render::SceneRenderer> renderer;
+        std::future<std::unique_ptr<scene_render::SceneRenderer>> job;
+        std::future<std::unique_ptr<FsysDisk>> disk_job;
+        std::vector<IUnknown*> resources;
+        ID3D12Fence* fence = nullptr;
+        uint64_t value = 0;
+        void close() {
+            for (auto& b : before) b.wait();
+            if (job.valid()) { try { (void)job.get(); } catch (...) {} }
+            if (disk_job.valid()) { try { (void)disk_job.get(); } catch (...) {} }
+            if (fence && fence->GetCompletedValue() < value) (void)fence->SetEventOnCompletion(value, nullptr);   // returns when it is reached
+            for (auto* r : resources) r->Release();
+            renderer.reset();
+        }
+    };
+    std::vector<std::future<void>> closing_;
+    void retire(std::shared_ptr<Old> old) {
+        std::erase_if(closing_, [](std::future<void>& c) { return c.wait_for(std::chrono::seconds(0)) == std::future_status::ready; });
+        if (queue_ && fence_) { ok(queue_->Signal(fence_, ++fence_value_), "signal"); old->fence = fence_; old->value = fence_value_; }
+        closing_.push_back(std::async(std::launch::async, [old] {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            old->close();
+        }));
+    }
+    void retire_renderer() {
+        if (!renderer_) return;
+        auto old = std::make_shared<Old>();
+        old->renderer = std::move(renderer_);
+        retire(std::move(old));
+        renderer_w_ = renderer_h_ = 0;
     }
     void free_all() {
-        free_targets();
-        if (job_.valid()) { try { (void)job_.get(); } catch (...) {} }   // it holds the texture source
-        renderer_.reset(); renderer_w_ = renderer_h_ = 0;
-        store_.reset(); textures_.reset(); files_.reset(); disk_.reset(); disk_path_.clear();
+        auto old = std::make_shared<Old>();
+        old->before = std::move(closing_); closing_.clear();
+        for (auto** r : {&colour_, &motion_, &depth_, &out_, &readback_})
+            if (*r) { old->resources.push_back(*r); *r = nullptr; }
+        for (auto** h : {&rtv_, &dsv_, &srv_})
+            if (*h) { old->resources.push_back(*h); *h = nullptr; }
+        iw_ = ih_ = ow_ = oh_ = 0; shown_ = false; out_readable_ = false;
+        old->job = std::move(job_); old->disk_job = std::move(disk_job_);
+        old->renderer = std::move(renderer_); renderer_w_ = renderer_h_ = 0;
+        old->store = std::move(store_); old->textures = std::move(textures_); old->files = std::move(files_); old->disk = std::move(disk_);
+        disk_path_.clear();
+        retire(std::move(old));
         status_ = Status{}; publish_status(status_);
     }
 
@@ -174,13 +260,6 @@ private:
         if (pso_) return;
         gpu::GpuContext& context = gpu::shared_context();
         device_ = context.device; queue_ = context.queue;
-        D3D12_DESCRIPTOR_HEAP_DESC hd{};
-        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = 3;
-        ok(device_->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&rtv_)), "rtv heap");
-        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV; hd.NumDescriptors = 1;
-        ok(device_->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&dsv_)), "dsv heap");
-        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 2; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-        ok(device_->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&srv_)), "srv heap");
         D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0};
         D3D12_ROOT_PARAMETER params[2]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; params[0].Constants.Num32BitValues = 4;
@@ -256,8 +335,15 @@ private:
         const uint32_t iw = uint32_t(std::lround(ow * ss)), ih = uint32_t(std::lround(oh * ss));
         if (ow == ow_ && oh == oh_ && colour_) return;
         free_targets();
-        renderer_.reset();             // its size is fixed at construction
+        retire_renderer();             // its size is fixed at construction
         ow_ = ow; oh_ = oh; iw_ = iw; ih_ = ih; ss_ = ss;
+        D3D12_DESCRIPTOR_HEAP_DESC hd{};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = 3;
+        ok(device_->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&rtv_)), "rtv heap");
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV; hd.NumDescriptors = 1;
+        ok(device_->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&dsv_)), "dsv heap");
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 2; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        ok(device_->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&srv_)), "srv heap");
         colour_ = texture2d(iw, ih, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, DXGI_FORMAT_R8G8B8A8_UNORM);
         motion_ = texture2d(iw, ih, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, DXGI_FORMAT_R16G16_FLOAT);
         depth_ = texture2d(iw, ih, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE, DXGI_FORMAT_D32_FLOAT);
@@ -286,11 +372,16 @@ private:
             std::unique_ptr<scene_render::SceneRenderer> built;
             try { built = job_.get(); } catch (const std::exception& e) { throw std::runtime_error(std::string("hero renderer: ") + e.what()); }
             if (job_settings_ == rs && job_w_ == iw_ && job_h_ == ih_) {
-                if (renderer_) wait_idle();
-                renderer_ = std::move(built); settings_ = rs; renderer_w_ = iw_; renderer_h_ = ih_;
+                retire_renderer();
+                renderer_ = std::move(built); ahead_class_ = -1; settings_ = rs; renderer_w_ = iw_; renderer_h_ = ih_;
                 return true;
             }
-            // settings or size changed while it was built: build again (the stale one was never used)
+            // settings or size changed while it was built: retire off the presenter thread and build again
+            if (built) {
+                auto old = std::make_shared<Old>();
+                old->renderer = std::move(built);
+                retire(std::move(old));
+            }
         }
         job_settings_ = rs; job_w_ = iw_; job_h_ = ih_;
         scene_render::RenderOptions ro;
@@ -299,6 +390,7 @@ private:
         ro.character_shading = rs.character_shading; ro.material_model = unsigned(rs.material_model);
         ro.pbr_texture_detail = unsigned(rs.pbr_texture_detail); ro.environment_lighting = unsigned(rs.environment_lighting);
         ro.geometry_detail = unsigned(rs.geometry_detail);
+        ro.character_models = rs.character_models;
         // no ray tracing, path tracing or screen effects: three small figures on a painted backdrop
         ro.rt_level = 0; ro.rt_gi_level = 0; ro.path_tracing = 0; ro.rt_volumetrics = 0; ro.contact_shadows = 0;
         ro.material_maps = 0; ro.parallax_relief = 0; ro.water_quality = 0; ro.sky_quality = 0; ro.draw_distance = 0;
@@ -314,22 +406,83 @@ private:
         return renderer_ != nullptr && renderer_w_ == iw_ && renderer_h_ == ih_;
     }
 
+    void hide() { shown_ = false; status_.ready = false; publish_status(status_); }
+
+    // The new models to have at hand: what the columns show and the cursors point at, then what a cursor reaches next (the
+    // stick steps through the eight classes, Turbo changes to the alter ego, eight classes on).
+    void want_heroes(const Request& rq, bool new_models) {
+        std::vector<scene_render::SceneRenderer::HeroChoice> wanted;
+        const auto want = [&](int cls, int colour) {
+            for (const auto& w : wanted) if (int(w.cls) == cls && int(w.colour) == colour) return;
+            wanted.push_back({unsigned(cls), unsigned(colour)});
+        };
+        if (new_models) {
+            int choosing = 0;
+            for (const auto& c : rq.columns) {
+                if (c.cls < 0 || !c.skin.empty()) continue;
+                want(c.cls, c.colour);
+                if (c.pose.cls >= 0) want(c.pose.cls, c.colour);
+                choosing += c.choosing;
+            }
+            const auto beside = [&](int step) {
+                for (const auto& c : rq.columns)
+                    if (c.cls >= 0 && c.choosing && c.skin.empty()) want((c.cls & 8) | ((c.cls + step) & 7), c.colour);
+            };
+            beside(1); beside(-1);
+            if (choosing <= 2) {
+                for (const auto& c : rq.columns) if (c.cls >= 0 && c.choosing && c.skin.empty()) want(c.cls ^ 8, c.colour);
+                beside(2); beside(-2);
+            }
+        }
+        renderer_->set_hero_stage(std::move(wanted), kKeepHeroes);
+    }
+    static constexpr unsigned kKeepHeroes = 12;
+
+    // On the title: the hero a start would bring is loaded and put on the graphics card now. His files take one to three
+    // seconds, which were black screen after Start Game. Pictures without a hero drive the loading, and end with it.
+    void load_ahead(const Request& rq) {
+        const Request::Column& c = rq.columns[0];
+        if (!settings_.character_models || c.cls < 0 || ahead_class_ == c.cls) return;
+        want_heroes(rq, true);
+        scene::SceneFrame f;
+        int shown[4];
+        const Request::Column nobody[4];
+        build_stage_frame(*store_, *files_, nobody, renderer_->game_width(), true, f, shown, nullptr);
+        draw_stage(f);
+        if (renderer_->hero_waiting(0, unsigned(c.cls), unsigned(c.colour))) return;
+        ahead_class_ = c.cls;
+    }
+    int ahead_class_ = -1;           // the hero renderer_ has at hand
+
+    void draw_stage(scene::SceneFrame& f) {
+        scene_render::OutputTargets targets;
+        const UINT inc = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        targets.colour = rtv_->GetCPUDescriptorHandleForHeapStart().ptr;
+        targets.motion = targets.colour + inc;
+        targets.depth = dsv_->GetCPUDescriptorHandleForHeapStart().ptr;
+        renderer_->render(store_->guest(), f, nullptr, nullptr, targets, nullptr);
+    }
+
     // Draws the newest request into out_ (and with `readback` copies it to readback_). False: nothing drawn.
     bool step(bool readback) {
         if (broken_) return false;
         Request rq;
         const double now = now_s();
         const bool fresh = take_request(rq);
+        Trace trace(rq);
         if (fresh) last_request_ = now;
         if (!fresh || rq.pic_w < 64 || rq.pic_h < 48) {
-            if (store_ && now - last_request_ > 20.0) free_all();          // not on the select screen any more: give the memory back
-            else if (shown_ && now - last_request_ > 0.5) { shown_ = false; status_.ready = false; publish_status(status_); }
+            if ((store_ || disk_job_.valid() || disk_ || renderer_ || job_.valid()) && now - last_request_ > 2.0) free_all();           // the game goes on: give the memory back
+            else if (shown_ && now - last_request_ > 0.5) hide();
             return false;
         }
         // the disk image: opened on a worker (indexing takes a moment), the overlay keeps the arcade art meanwhile
         if (!disk_ || rq.disk != disk_path_) {
+            if (rq.disk != disk_path_) {
+                free_all();
+                disk_path_ = rq.disk;
+            }
             if (!disk_job_.valid()) {
-                if (rq.disk != disk_path_) { free_all(); disk_path_ = rq.disk; }
                 const std::string path = rq.disk;
                 disk_job_ = std::async(std::launch::async, [path]() -> std::unique_ptr<FsysDisk> {
                     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -338,33 +491,46 @@ private:
             }
             if (disk_job_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
             disk_ = disk_job_.get();
-            if (!disk_) throw std::runtime_error("cannot read the disk image " + rq.disk);
+            if (!disk_) { disk_path_.clear(); throw std::runtime_error("cannot read the disk image " + rq.disk); }
             files_ = std::make_unique<scene::FsysFileSource>(*disk_);
             textures_ = std::make_unique<scene::TextureSource>(files_.get());
             store_ = std::make_unique<HeroStore>();
             performer_folder_ = scene::performance_folder();
-            renderer_.reset();
         }
         ensure_pipeline();
         const uint32_t ow = rq.pic_w, oh = uint32_t(std::lround(rq.pic_h * (kBandBottom - kBandTop) / 384.0f));
         ensure_targets(ow, oh);
-        if (!ensure_renderer(rq.settings)) return false;
+        const bool built = ensure_renderer(rq.settings);
+        if (built != status_.built) { status_.built = built; publish_status(status_); }
+        if (!built) return false;
+        if (rq.prepare) { if (shown_) hide(); load_ahead(rq); return false; }
+        if (store_->nearly_full()) {
+            // every class in several colours and levels was looked at: start again with an empty memory
+            store_ = std::make_unique<HeroStore>();
+            renderer_->flush_caches();
+        }
+        const bool new_models = settings_.character_models != 0;
+        want_heroes(rq, new_models);
+        trace.mark("prepare");
 
         // ---- the stage: one camera, a hero per column (select3d_scene.cpp, shared with the off-screen tool)
         scene::SceneFrame f;
         Status out = status_;
-        performer_.open(scene::performances_wanted(std::getenv("GDL_HD_HEROES"), std::getenv("GDL_HERO_MOTION")) ? performer_folder_ : std::filesystem::path{});
-        build_stage_frame(*store_, *files_, rq.columns, renderer_->game_width(), f, out.shown_class, &performer_);
+        performer_.open(performer_folder_);
+        build_stage_frame(*store_, *files_, rq.columns, renderer_->game_width(), new_models, f, out.shown_class, &performer_);
         out.error = store_->error();
 
+        trace.mark("heroes");
         // ---- record: the scene renderer submits its own list; then the reduction to display size
-        scene_render::OutputTargets targets;
         const UINT inc = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-        targets.colour = rtv_->GetCPUDescriptorHandleForHeapStart().ptr;
-        targets.motion = targets.colour + inc;
-        targets.depth = dsv_->GetCPUDescriptorHandleForHeapStart().ptr;
-        renderer_->render(store_->guest(), f, nullptr, nullptr, targets, nullptr);
+        draw_stage(f);
+        for (int p = 0; p < 4; ++p) {
+            const Request::Column& c = rq.columns[p];
+            if (out.shown_class[p] >= 0 && c.skin.empty() && renderer_->hero_waiting(unsigned(p), unsigned(c.pose.cls), unsigned(c.colour))) out.shown_class[p] = -1;
+        }
 
+        trace.mark("render");
+        trace.shown = out.shown_class;
         const unsigned li = list_index_; list_index_ ^= 1;
         if (submitted_[li] && fence_->GetCompletedValue() < submitted_[li]) { fence_->SetEventOnCompletion(submitted_[li], event_); WaitForSingleObject(event_, INFINITE); }
         ok(alloc_[li]->Reset(), "allocator reset");
@@ -423,6 +589,7 @@ private:
         out_readable_ = true;
         shown_ = true;
         out.serial = rq.serial; out.rendered_at = now; out.ready = true; out.width = ow_; out.height = oh_;
+        out.character_models = settings_.character_models;
         out.gpu_ms = renderer_->stats().gpu_ms;
         status_ = out;
         publish_status(status_);

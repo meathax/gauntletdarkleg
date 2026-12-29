@@ -41,8 +41,7 @@ const char* colour_abbr(int colour) { return kColoursUc[clamp_col(colour)]; }
 bool class_levelled(int cls) { return clamp_cls(cls) < 8; }
 int anim_class(int cls) { cls = clamp_cls(cls); return cls >= 8 ? cls - 8 : cls; }
 
-static std::string g_skin;
-HeroFiles hero_files(int cls, int colour, int level) {
+HeroFiles hero_files(int cls, int colour, int level, const std::string& skin) {
     cls = clamp_cls(cls); colour = clamp_col(colour);
     HeroFiles f;
     // PlayerModelLoad: levelled characters use "<colour><level/10>0" (sprintf "players/%s/%s%d0")
@@ -56,18 +55,17 @@ HeroFiles hero_files(int cls, int colour, int level) {
     if (class_levelled(cls) || cls >= 8) f.weapon = "WEAP_HOLD";
     else f.weapon = std::string("WEAP_") + kColoursUc[colour] + "_HD" + std::to_string((level < 10 ? 0 : level < 50 ? 1 : 2) + 1);
     f.wrist = kRightWrist[cls];
-    if (!g_skin.empty() && cls < 8) {
+    if (!skin.empty() && cls < 8) {
         // PlayerLoad (src/game/player_load.c): rec +0xD0 = the passport model's directory name, loaded as
         // "players/<class>/<dir>" with the object prefix "<ABBR>_<DIR>"; the code models hold WEAP_HOLD.
-        f.model_dir = std::string("players/") + kDirs[cls] + "/" + g_skin;
-        std::string uc = g_skin;
+        f.model_dir = std::string("players/") + kDirs[cls] + "/" + skin;
+        std::string uc = skin;
         for (auto& ch : uc) ch = char(std::toupper(static_cast<unsigned char>(ch)));
         f.prefix = std::string(kAbbr[cls]) + "_" + uc;
         f.weapon = "WEAP_HOLD";
     }
     return f;
 }
-void set_skin_override(const std::string& dir) { g_skin = dir; }
 
 // ---- rotation (src/math/rotation.c), precise sine / cosine instead of the engine's fast ones
 void mat_from_angles3(float m[9], const float a[3]) {
@@ -399,13 +397,13 @@ bool HeroStore::build(FileSource& files, HeroRig& rig, const HeroFiles& hf, bool
     return true;
 }
 
-HeroRig* HeroStore::hero(FileSource& files, int cls, int colour, int level) {
+HeroRig* HeroStore::hero(FileSource& files, int cls, int colour, int level, const std::string& skin) {
     cls = clamp_cls(cls); colour = clamp_col(colour);
     const int tens = class_levelled(cls) ? std::clamp(level, 0, 99) / 10 : 0;
-    for (auto& r : rigs_) if (r->cls == cls && r->colour == colour && r->level / 10 == tens) return r->ok ? r.get() : nullptr;
+    for (auto& r : rigs_) if (r->cls == cls && r->colour == colour && r->level / 10 == tens && r->skin == skin) return r->ok ? r.get() : nullptr;
     auto rig = std::make_unique<HeroRig>();
-    rig->cls = cls; rig->colour = colour; rig->level = tens * 10;
-    rig->ok = build(files, *rig, hero_files(cls, colour, rig->level), false);
+    rig->cls = cls; rig->colour = colour; rig->level = tens * 10; rig->skin = skin;
+    rig->ok = build(files, *rig, hero_files(cls, colour, rig->level, skin), false);
     if (!rig->ok) error_ = rig->error;
     rigs_.push_back(std::move(rig));
     return rigs_.back()->ok ? rigs_.back().get() : nullptr;
@@ -479,6 +477,34 @@ void HeroStore::pose(HeroRig& rig, int seq, float frame, const Mat34& placement)
         if (tflags & 0x700u) { flags |= 8u; for (int k = 0; k < 3; ++k) wf(nd.mbnode + 0x30 + 4u * k, ps.scale[k]); }
         else flags &= ~8u;
         w32(nd.mbnode + 4, flags);
+    }
+}
+
+// Rotate at the spine and neck pivots in stage space. Both rig families
+// inherit the same motion through the arms, weapon and head attachments.
+void HeroStore::salute(const HeroRig& rig, float chest, float head, float turn) {
+    for (const auto& joint : rig.nodes) {
+        const bool torso = joint.name == "CHEST_SE" || joint.name == "UPPERTOR";
+        if (!torso && joint.name != "NECK") continue;
+        const float angle = (torso ? chest : head) * 0.0174532925f;
+        scene::Mat34 parent{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+        for (int i = joint.parent; i >= 0; i = rig.nodes[i].parent) {
+            scene::Mat34 m;
+            std::memcpy(m.data(), p(rig.nodes[i].mbnode + 0x3C), sizeof(m));
+            parent = scene::mat_concat(m, parent);
+        }
+        // Express the viewer's horizontal axis (-1, 0, 0) in the joint parent's basis.
+        const float c = std::cos(turn), s = std::sin(turn);
+        const float x = c * parent[0] + s * parent[2], y = c * parent[3] + s * parent[5], z = c * parent[6] + s * parent[8];
+        const float a = std::cos(angle), b = std::sin(angle), k = 1 - a;
+        const scene::Mat34 delta{a + k * x * x, k * x * y + b * z, k * x * z - b * y,
+                                 k * x * y - b * z, a + k * y * y, k * y * z + b * x,
+                                 k * x * z + b * y, k * y * z - b * x, a + k * z * z, 0, 0, 0};
+        auto* local = p(joint.mbnode + 0x3C);
+        scene::Mat34 m;
+        std::memcpy(m.data(), local, sizeof(m));
+        const auto result = scene::mat_concat(delta, m);
+        std::memcpy(local, result.data(), 9 * sizeof(float)); // preserve the pivot
     }
 }
 

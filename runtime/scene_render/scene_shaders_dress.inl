@@ -3,9 +3,9 @@ R"HLSL(
 // shader by scene_hero_dress.inl, with entry points of its own. The free constants of a hero's draw hold:
 //   matmap        surroundings (layer), their strength, display gamma, self-shadow layer + 1 (0 = none)
 //   mattint       key light, exposure
-//   relief        part flags (1 cutout, 4 cards), coverage (0 solid, 1 alpha to coverage, 2 dither), texture, room level
+//   relief        part flags (1 cutout, 4 cards, 8 first-person hands), coverage (0 solid, 1 alpha to coverage, 2 dither), texture, room level
 //   stain_sphere  0..2 view space to the self-shadow map; 3: its size, normal offset, depth of the map in units, bias
-//   stain_pigment 0 sky light, 1 ground light, 2 back light, 3 the team's rim: all of them factors of the colours below
+//   stain_pigment 0 sky light, 1 ground light, 2 back light, 3 the team's rim. [3].w marks the select stage.
 static const float3 kKey = {1.62, 1.22, 0.86}, kBack = {0.70, 1.02, 1.50};        // torches; moonlight from behind
 static const float3 kSky = {0.050, 0.066, 0.098}, kFloor = {0.034, 0.024, 0.016}; // the cold air above, warm stone below
 static const float kAir = 0.52, kTeam = 0.42;
@@ -31,6 +31,12 @@ HeroOut VSHero(HeroIn i) {
     q.pos = i.pos; q.uv = i.uv; q.uv2 = i.uv2; q.nrm = i.nrm; q.shade = i.shade; q.was = i.was;
     HeroOut o;
     o.v = VS(q);
+    if ((uint(relief.x + 0.5) & 8u) != 0u) {
+        // First-person viewmodels live in isotropic eye space; g.lens only rescales x/y to keep their own FOV on screen.
+        // Keep shading position, normals, view ray, reflections, contact AO and self-shadows in isotropic eye space.
+        o.v.vp.xyz = i.pos * mv2.z;
+        o.v.nv.xyz = i.nrm;
+    }
     o.v.local_pos = float3(i.rest.xyz) * (8.0 / 32767.0);
     o.v.lmg = i.tint.rgb * (255.0 / 128.0);
     o.what = i.look.x;
@@ -129,6 +135,13 @@ float3 mirror_share(float3 f0, float rough, float nv) {          // the share of
 float hash_noise(float2 p) { return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715)))); }
 )HLSL"
 R"HLSL(
+#ifndef HERO_MATTER                                // the hands of the first person fill these in (scene_shaders_view.inl)
+#define HERO_MATTER(m) (m)
+#define HERO_MAP(x) (x)
+#define HERO_CONTACT
+#define HERO_LIGHT
+#define HERO_GLOW
+#endif
 struct Lit { PsOut p; float3 base, n; float rough, metal, glow; };
 Lit hero_lit(HeroOut h, bool front) {
     VsOut i = h.v;
@@ -138,8 +151,9 @@ Lit hero_lit(HeroOut h, bool front) {
     uint m = h.what;
     // a beard's edge runs smoothly through the triangles of a sculpted face, a little ragged
     if (which == 4u && h.wear.w + (hash_noise(i.pos.xy) - 0.5) * 0.30 > 0.5) m = 15u;
+    m = HERO_MATTER(m);
     const float2 ux = ddx(i.uv), uy = ddy(i.uv);
-    const float4 map = which == 3u ? float4(1.0, 1.0, 1.0, 1.0) : sample_tex(tex0, i.uv, ux, uy, (flags & F_CLAMP_S0) != 0u, (flags & F_CLAMP_T0) != 0u);
+    const float4 map = which == 3u ? float4(1.0, 1.0, 1.0, 1.0) : HERO_MAP(sample_tex(tex0, i.uv, ux, uy, (flags & F_CLAMP_S0) != 0u, (flags & F_CLAMP_T0) != 0u));
     float cover = 1.0;
     const bool dotted = relief.y > 1.5 || (relief.y < 0.5 && any(jit.xy != 0.0));       // a later stage smooths over the frames
     if (cards) {
@@ -164,15 +178,18 @@ Lit hero_lit(HeroOut h, bool front) {
     float3 albedo = pow(saturate((which == 5u ? 1.0 : map.rgb) * i.lmg), 2.2);
     const float3 rx = ddx(i.local_pos), ry = ddy(i.local_pos);
     float3 rn = cross(rx, ry), vn = cross(px, py);
+    const float3 rn_area = rn, vn_area = vn;
     rn = dot(rn, rn) > 1e-22 ? normalize(rn) : float3(0.0, 0.0, 1.0);
     vn = dot(vn, vn) > 1e-22 ? normalize(vn) : G;
     float4 look = float4(0.5, 0.5, 0.5, 0.0);
     if (m < 16u && !cards) {
-        const float3 r = normalize(carried(N, px, py, vn, rx, ry, rn) + 1e-7);
+        // The hands of the first person (part 8) are drawn smaller than they are: turn directions, do not stretch them.
+        const float even = (part & 8u) != 0u ? sqrt(max(length(vn_area), 1e-24) / max(length(rn_area), 1e-24)) : 1.0;
+        const float3 r = normalize(carried(N, px, py, vn, rx * even, ry * even, rn) + 1e-7);
         const Grain g = grain_of(i.local_pos, rx, ry, r, m);
         look = g.look;
         const float3 slope = g.slope - r * dot(g.slope, r);
-        N = normalize(N - carried(slope, rx, ry, rn, px, py, vn));
+        N = normalize(N - carried(slope, rx * even, ry * even, rn, px, py, vn));
     }
     float own_metal = 0.0, own_open = 1.0;
     if (which == 4u) {                            // a body with maps of its own
@@ -252,9 +269,30 @@ Lit hero_lit(HeroOut h, bool front) {
     else if (m == 20u) { rough = 0.32; }
     else if (m == 21u) { rough = 0.34; soft = float3(0.42, 0.2, 0.16); }
     else if (m == 22u) { glow = 1.0; }
+    const bool enhanced = which == 4u && m == 24u;    // an arcade hero in finer paint: the light is in the picture, as it always was
+    // The enhanced packs share material 24. Their surface maps carry the
+    // distinction instead: roughness around .58 on skin, .82 on fabric,
+    // .34 on plate (body.py). Keep those differences through mip filtering.
+    const bool onStage = stain_pigment[3].w > 0.5;
+    const bool inGame = slime0.x > 0.0 && !onStage;
+    const bool hands = (part & 8u) != 0u;
+    if (enhanced) {
+        const float fabric = smoothstep(0.61, 0.73, look.r) * (1.0 - own_metal);
+        if (!onStage) {
+            sheen = 0.32 * fabric;
+            f0 = lerp(0.023, 0.012, fabric);
+            rough = clamp(rough, hands ? 0.40 : 0.46, 0.89);
+            // Keep the close-up weapon reflection calibrated for view_steel.
+            own_metal *= hands ? 0.45 : 0.54;
+        } else {
+            own_metal *= 0.45;
+            f0 = 0.014;
+            rough = max(rough, 0.70 - 0.45 * own_metal);
+        }
+    }
     if (own_metal > 0.02) {                       // maps that say themselves what is metal
         metal = own_metal;
-        f0 = lerp(0.04, albedo * 1.6, own_metal);
+        f0 = lerp(f0, albedo * 1.6, own_metal);
     }
     if (dirt > 0.0 && m < 18u && !cards) {        // soot and old dirt in the creases, on hems and boots
         const float3 soot = float3(0.020, 0.0155, 0.0115);
@@ -277,6 +315,7 @@ Lit hero_lit(HeroOut h, bool front) {
     const float facing = 1.0 - saturate(dot(S, V)), up = saturate(dot(N, world_y.xyz) * 0.5 + 0.5);
     float thick = 0.0;
     float shade = self_shade(P, S, thick);
+    HERO_CONTACT
     const float ao2 = saturate(ao);
     // light bounced between folds of the same colour is not black (Jimenez)
     const float3 a1 = 2.0404 * albedo - 0.3324, a3 = -4.7951 * albedo + 0.6417, a5 = 2.7552 * albedo + 0.6903;
@@ -285,12 +324,29 @@ Lit hero_lit(HeroOut h, bool front) {
     float3 room = float3(0.16, 0.16, 0.19);
     [branch] if (slime0.z > 0.5) room = max(dsttex.Load(int3(int(slime1.x), int(slime0.w), 0)).rgb, 0.004);
     const float level = dot(room, float3(0.24, 0.67, 0.09));
-    const float3 hue = lerp(float3(1.0, 1.0, 1.0), clamp(room / max(level, 0.01), 0.35, 2.2), 0.42);
-    const float share = clamp(pow(level / 0.17, 0.45), 0.66, 1.5);
-    const float3 key = kKey * mattint.rgb * lerp(float3(1.0, 1.0, 1.0), hue, 0.45) * share;
-    const float3 back = kBack * stain_pigment[2].rgb * lerp(float3(1.0, 1.0, 1.0), hue, 0.2) * (1.2 - 0.45 * smoothstep(0.1, 0.6, level));
-    const float3 fill = hue * share, sky = kSky * stain_pigment[0].rgb * fill, floor_ = kFloor * stain_pigment[1].rgb * fill;
-    const float3 ambient = (hero_air(N, 1.0) * fill + lerp(floor_, sky, up)) * around;
+    // The meter samples the already display-encoded scene. Keep a neutral
+    // key for painted colours and let indirect light carry more of the room.
+    // Suppress chroma noise near black and cap spill from saturated scenery.
+    const float adapt = saturate(slime0.z);
+    const float3 localHue = clamp((room - level) / (level + 0.055), -0.52, 0.72);
+    const float3 neutral = float3(1.0, 1.0, 1.0);
+    const float3 fallbackHue = lerp(neutral, clamp(room / max(level, 0.01), 0.35, 2.2), enhanced ? 0.25 : 0.42);
+    const float3 hue = lerp(fallbackHue, 1.0 + localHue * (enhanced ? 0.21 : 0.32), adapt);
+    const float3 bounceHue = hue + adapt * localHue * 0.32;
+    // A sunlit floor shouldn't put the whole character at maximum exposure.
+    const float share = lerp(clamp(pow(level / 0.17, 0.45), 0.66, 1.5),
+                             0.59 + 0.65 * smoothstep(0.035, 0.58, level), adapt);
+    // the arcade lit its heroes white: their colours stay their own
+    const float3 grey = float3(0.30, 0.59, 0.11);
+    const float3 sun = enhanced ? lerp(kKey, dot(kKey, grey), 0.75) * 0.82 : kKey, moon = enhanced ? lerp(kBack, dot(kBack, grey), 0.6) : kBack;
+    const float3 key = sun * mattint.rgb * lerp(float3(1.0, 1.0, 1.0), hue, 0.45) * share;
+    const float3 back = moon * stain_pigment[2].rgb * lerp(float3(1.0, 1.0, 1.0), bounceHue, 0.2 + 0.43 * adapt)
+                        * (1.2 - 0.45 * smoothstep(0.1, 0.6, level)) * lerp(1.0, 0.68 + 0.27 * share, adapt);
+    const float3 fill = bounceHue * share, sky = kSky * stain_pigment[0].rgb * fill, floor_ = kFloor * stain_pigment[1].rgb * fill;
+    // Broad reflected light on the shadow side keeps faces and cloth folds
+    // readable at gameplay size. Preserve cavities and the metal response.
+    const float softFill = adapt * (1.0 - saturate(nl)) * saturate(nv) * (0.105 - 0.055 * up);
+    const float3 ambient = (hero_air(N, 1.0) * fill + lerp(floor_, sky, up) + hue * softFill) * around;
     float3 lit = 0.0;
     if (hair) {
         // two highlights along the strand, the second one coloured by the hair (Marschner, simplified), and light from behind
@@ -355,6 +411,30 @@ Lit hero_lit(HeroOut h, bool front) {
         if (m == 0u || m == 1u) lit += float3(0.36, 0.085, 0.032) * albedo * (key * exp(-9.0 * thick) * (1.0 - shade) * 0.55 + back * pow(facing, 4.0) * 0.5);
         if (m == 18u) lit += (hero_air(reflect(-V, S), 0.05) * 0.10 + key * pow(saturate(dot(S, H)), 220.0) * 2.2) * open;
     }
+    // Model the broad edge in linear light, before the highlight roll-off.
+    // Follow the silhouette, not every groove of a normal map. Broad cloth
+    // and hair sheen survives at distance, while metal catches a tighter band.
+    [branch] if (inGame) {
+        const float farView = slime0.y;
+        const float edge = lerp(facing * facing, facing, 0.17 + 0.31 * farView);
+        const float side = smoothstep(-0.24, 0.70, dot(S, B));
+        const float crown = saturate(0.58 + 0.42 * dot(S, world_y.xyz));
+        const float low = 1.0 - smoothstep(0.075, 0.46, level);
+        const float specEdge = edge * lerp(facing, 1.0, rough);
+        const float fibre = hair ? 1.18 : skin ? 0.48 : 0.64 + 0.38 * sheen;
+        const float response = lerp(edge * fibre, specEdge * 1.52, metal);
+        const float3 tint = lerp(sqrt(saturate(albedo)), neutral, skin ? 0.32 : 0.57);
+        const float3 skylight = lerp(back, bounceHue, 0.24);
+        lit += skylight * tint * response * (0.21 + 0.28 * low + 0.13 * farView)
+             * (0.10 + 0.90 * side) * crown * saturate(ao) * (hands ? 0.45 : 1.0);
+        // A broad polished face can catch the entire key. Ease that peak
+        // before the per-channel curve turns every part of it solid white.
+        if (enhanced && !hands) {
+            const float peak = max(lit.r, max(lit.g, lit.b));
+            lit /= 1.0 + 0.62 * max(peak - 0.90, 0.0) * saturate(metal * 2.0);
+        }
+    }
+    HERO_LIGHT
     lit *= mattint.w;
     o.base = pow(saturate(albedo), matmap.z / 2.2);          // the ray-traced lights mix with colours before the display's curve
     lit = lit < 0.55 ? lit : 0.55 + 0.45 * (1.0 - exp((0.55 - lit) / 0.45));
@@ -368,8 +448,17 @@ Lit hero_lit(HeroOut h, bool front) {
     [branch] if (rig.x > 0.0) {
         const float side = smoothstep(-0.28, 0.72, dot(S, B)), other = smoothstep(-0.25, 0.80, dot(S, float3(-0.82, 0.40, 0.41)));
         const float where = saturate(dot(P - slime5.xyz, world_y.xyz) / slime5.w), upper = 0.6 + 0.4 * smoothstep(0.16, 0.68, where);
-        const float outline = lerp(rim, wrap, 0.35 + 0.4 * rig.y);
-        float3 extra = team * (outline * upper * (0.10 + 0.34 * other + 0.10 * side) * (0.8 + 0.45 * action.w + 0.6 * action.y) * kTeam * stain_pigment[3].x) * ao2;
+        // Keep the team accent on the opposite edge. On skin, favour the
+        // painted complexion over the team colour, especially in close-up.
+        const float outline = facing * facing * lerp(facing, 1.0, 0.50 + 0.40 * rig.y);
+        const float strength = (skin ? 0.52 : enhanced ? 0.72 + 0.28 * metal + 0.5 * sheen : 1.0) * (hands ? 0.60 : 1.0);
+        float3 extra = lerp(team, second_, 0.20) * (outline * upper * (0.06 + 0.57 * other + 0.05 * side)
+            * (0.88 + 0.45 * action.w + 0.6 * action.y) * kTeam * stain_pigment[3].x * strength) * saturate(ao);
+        if (!inGame) {
+            const float stageEdge = lerp(rim, wrap, 0.35 + 0.4 * rig.y);
+            extra = team * (stageEdge * upper * (0.10 + 0.34 * other + 0.10 * side)
+                * (0.8 + 0.45 * action.w + 0.6 * action.y) * kTeam * stain_pigment[3].x) * ao2;
+        }
         const float3 R = reflect(-V, N);
         if (slime4.w > 0.5) {
             const float3 metal_ = slime4.w > 1.5 ? float3(1.0, 0.61, 0.105) : float3(0.64, 0.82, 1.0);
@@ -403,7 +492,7 @@ Lit hero_lit(HeroOut h, bool front) {
         c += core * (0.16 * rim + 0.86 * flash) * lerp(colour, 1.0, 0.74);
         glow = max(glow, core * 0.8);
     }
-    [branch] if (m >= 22u) {                      // decals, spell orbs: as they were painted
+    [branch] if (m == 22u || m == 23u) {                      // decals, spell orbs: as they were painted
         uint surface = uint(max(0.0, floor((i.col.b + 0.5) * 0.25)));
         const float3 pigment = float3(i.col.rg, i.col.b - 4.0 * surface);
         o.base = map.rgb * (m == 22u ? i.lmg : pigment);
@@ -411,6 +500,8 @@ Lit hero_lit(HeroOut h, bool front) {
         c = fitted_hero_light(i, o.base, map.rgb, surface);
         if (m == 22u) c = max(c, o.base * 1.1);
     }
+
+    HERO_GLOW
 
     // ---- the scene's own effects on every surface
 #ifdef GDL_FLUIDS

@@ -37,15 +37,20 @@ struct Clip {
         return release ? release/fps+(frames.size()-release)/recovery_fps : frames.size()/fps;
     }
     Pose sample(float seconds, bool loop = true) const {
+        if (frames.empty()) return {nullptr, nullptr, 0.f};
+        const float dur = duration();
+        if (!(dur > 0.f) || !std::isfinite(dur)) return {&frames[0], &frames[0], 0.f};
         float t=std::isfinite(seconds)?std::max(0.f,seconds):0.f;
-        t=loop?std::fmod(t,duration()):std::min(t,duration());
+        t=loop?std::fmod(t,dur):std::min(t,dur);
         const float n=release && t>=release/fps ? release+(t-release/fps)*recovery_fps : t*fps;
         const auto i=std::min(frames.size()-1,size_t(n));
         const auto j=i+1<frames.size()?i+1:loop?0:i;
         return {&frames[i],&frames[j],i==j?0.f:n-float(i)};
     }
     const Frame& at(float seconds, bool loop = true) const {
-        return *sample(seconds,loop).frame;
+        static const Frame empty{};
+        const Pose p = sample(seconds,loop);
+        return p.frame ? *p.frame : empty;
     }
 };
 
@@ -62,6 +67,7 @@ struct Model {
     // Every attack of the tree, each with its recovery (see rage).
     std::vector<Clip> attacks;
     float top = 1e6f, bottom = -1e6f, radius = 0;
+    float front = 0;        // how far it reaches ahead of its middle at rest
     // Ground the feet cover in a second of the Move clip at its own rate, in
     // units of the model. Zero: this body hovers or glides over the floor.
     float stride = 0;
@@ -75,7 +81,10 @@ struct Model {
 // The measured height includes anything held overhead. A raised sword must
 // not shrink a champion below the size the game draws the same monster at.
 inline float body_scale(const Model& m) {
-    return std::max(1.f,5.6f*roster[m.id].type().height/(m.bottom-m.top));
+    const auto& t=roster[m.id].type();
+    const float tall=m.bottom-m.top,scale=std::max(1.f,5.6f*t.height/tall);
+    // A golem fills a hall and hides the players behind it. It has to pass doors.
+    return t.most>0?std::min({scale,t.most/tall,4.7f/std::max(.1f,m.front)}):scale;
 }
 // Places a model on the floor. `fallen` runs from 0, upright, to 1.
 inline scene::Mat34 stance(const Model& m, float scale, float fallen) {

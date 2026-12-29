@@ -226,7 +226,8 @@ private:
         walk=std::clamp(std::max(num(v.leader_walk),straight),0.f,1e6f);
         // Knights keep closer, Archers and Jesters roam the whole range.
         static constexpr float roam[8]={0.95f,0.9f,0.95f,1.f,0.95f,0.9f,0.95f,1.f};
-        limit=std::min(std::max(k.support,std::clamp(num(v.max_range),0.f,1e5f)*roam[hero]),k.tether);
+        const float range=v.form_reach>0.f?1.f:roam[hero];
+        limit=std::min(std::max(k.support,std::clamp(num(v.max_range),0.f,1e5f)*range),k.tether);
         leader_still=v.leader_still;
         daring=std::clamp((health-k.low_health)/(k.healthy-k.low_health),0.f,1.f);
         for(unsigned i=0;i<4;++i) {
@@ -434,6 +435,9 @@ private:
         wait_used=0;
     }
 
+    float strike_range(const View& v) const {
+        return v.form_reach>0.f?v.form_reach:v.melee?tune.melee_reach:tune.ranged_reach;
+    }
     bool rescue(const View& v,Intent& next) {
         const auto& k=tune;
         const bool need=v.leader_helpless||leader_low||
@@ -467,7 +471,7 @@ private:
             const float d=far(f.at,at);
             if(d>k.threat_range)continue;
             // Without a route the leader is the goal: the way home can drop down a ledge, roving cannot.
-            if(far(f.at,self)-std::clamp(num(f.radius),0.f,5.f)>(v.melee?k.melee_reach:k.ranged_reach)||!f.visible) {
+            if(far(f.at,self)-std::clamp(num(f.radius),0.f,5.f)>strike_range(v)||!f.visible) {
                 if(!f.reachable&&out.goal==Goal::Rescue&&out.target==f.id)hold(shunned,shun_at,f.id,2*k.shun);
                 if(!f.reachable||held(shunned,f.id))continue;
             }
@@ -499,7 +503,7 @@ private:
         const bool hunting=out.goal==Goal::Hunt,roam=may_roam(v);
         const bool fresh=hunting&&now-target_since<k.target_commit;
         pressing_pick=false;
-        const bool ranged=!v.melee;
+        const float weapon_reach=strike_range(v);
         const float span=std::max(limit,12.f);
         // Daring scales how far from the leader we fight.
         const bool marching=march_x!=0||march_z!=0;
@@ -513,7 +517,7 @@ private:
             const bool mine=hunting&&f.id==out.target,keep=mine&&fresh;
             const float radius=std::clamp(num(f.radius),0.f,5.f);
             const float d=std::max(0.f,far(f.at,self)-radius),dl=far(f.at,leader);
-            const bool in_reach=d<=(ranged?k.ranged_reach:k.melee_reach)&&f.visible;
+            const bool in_reach=d<=weapon_reach&&f.visible;
             if(!f.reachable&&!in_reach) {
                 if(mine)hold(shunned,shun_at,f.id,k.unreachable_shun);
                 continue;
@@ -547,7 +551,7 @@ private:
             const float friends=float(std::min(pack,4u));
             const float life=num(f.life);
             float cost=k.travel*d*(f.visible?1.f:k.hidden)/span*(2.f-daring);
-            if(hero==3)cost*=0.75f;                                // Archer: distance is no object
+            if(v.form_reach==0.f&&hero==3)cost*=0.75f;            // Archer: distance is no object
             float score=1.f-cost;
             // A pack too big for us and whoever is near it. The leader's attackers are not a choice.
             const float excess=std::clamp(float(pack)+(f.spawner?0.f:1.f)-able_at(f.at),0.f,5.f);
@@ -561,7 +565,10 @@ private:
                 score+=k.finish*std::max(0.f,1.f-life/100.f);
                 score-=k.tough*std::min(1.f,life/k.tough_life)*(f.spawner?0.5f:1.f);
             }
-            switch(hero) {
+            // A monster chooses the same prey on the way in as it does in
+            // combat. Cap its preference at a class bonus, below a mate's claim.
+            if(v.form_reach>0.f)score+=std::clamp(.1f*num(f.preference),-.4f,.4f);
+            else switch(hero) {
             case 0: if(radius>=k.big_radius)score+=0.35f;break;    // Warrior: the biggest one
             case 1: if(after_leader)score+=0.4f;break;              // Valkyrie: the leader's attackers
             case 2: score+=0.1f*std::min(friends,3.f);break;       // Wizard: packs

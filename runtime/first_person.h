@@ -16,7 +16,7 @@ struct View {
     std::atomic<float> yaw{0}, pitch{0}, cx{.5f}, cy{.5f}, height{1}, width{1};
 };
 inline View views[4];
-inline std::atomic<float> sensitivity{1}, vertical_sensitivity{1}, deadzone{.12f}, fov{105};
+inline std::atomic<float> sensitivity{1}, vertical_sensitivity{1}, deadzone{.12f}, fov{95};
 inline std::atomic<bool> paused{false}, split_required{false};
 
 inline unsigned reticle_mask(unsigned selected,unsigned displayed,unsigned available_seats,bool gameplay) {

@@ -7,7 +7,7 @@
 // "level model index mesh_type kind name" once per texture model and level (tools/audio/world/survey.py reads both).
 
     struct WsCluster { uint8_t kind; float lo[3], hi[3]; };
-    struct WsMesh { std::vector<WsCluster> clusters; std::vector<std::array<float, 9>> floor; bool lightmapped = false; };
+    struct WsMesh { std::vector<WsCluster> clusters; std::vector<std::array<float, 9>> floor; bool lightmapped = false, partial = false; };   // partial: some names were not readable yet
     std::unordered_map<const Mesh*, WsMesh> ws_mesh;                 // per mesh: classified clusters (object space)
     std::unordered_map<uint32_t, uint8_t> ws_tex;                    // texture id -> kind (Kind), learnt once per level
     struct WsTrack { float pos[3]; double t = -1, first = -1, still_t = -1; float vel[3] = {}; float speed = 0; float moved = 0; bool dynamic = false; uint16_t id = 0; };
@@ -16,6 +16,7 @@
     std::vector<gdl::world_sound::Source> ws_reg;                    // static sources of the level
     std::vector<gdl::world_sound::Source> ws_dyn;                    // dynamic sources of the last scan
     std::vector<gdl::world_sound::Source> ws_dyn_scratch, ws_all_scratch;
+    std::unordered_set<uint16_t> ws_live_gens;                       // registry ids of generators the gore tracker has seen alive
     uint32_t ws_level = 0xFFFFFFFFu, ws_frame = 0;
     uint64_t ws_last_serial = ~0ull;
     uint16_t ws_next_id = 1;
@@ -26,6 +27,7 @@
 
     uint8_t ws_tex_kind(const GuestRam& ram, uint32_t tid, int8_t mesh_type) {
         using namespace gdl::world_sound;
+        audit_name_unknown = false;                                   // the answers below that skip audit_tex_name are known
         if (tid == kNoTexture) return kNone;
         if (auto it = ws_tex.find(tid); it != ws_tex.end()) return it->second;
         std::string name = audit_tex_name(ram, tid);
@@ -89,7 +91,7 @@
             WsCluster& cl = m.clusters[it->second];
             for (int v = 0; v < 3; ++v) for (int k = 0; k < 3; ++k) { cl.lo[k] = std::min(cl.lo[k], p[v][k]); cl.hi[k] = std::max(cl.hi[k], p[v][k]); }
         }
-        if (unknown) { static WsMesh none; none = std::move(m); return none; }   // names not ready: classify again next time
+        if (unknown) { static WsMesh none; m.partial = true; none = std::move(m); return none; }   // names not ready: classify again next time
         return ws_mesh.emplace(&mesh, std::move(m)).first->second;
     }
 
@@ -227,7 +229,7 @@
         using namespace gdl::world_sound;
         const uint32_t level = ram.u32(0x8021CBE8u);
         if (level != ws_level) {
-            ws_level = level; ws_reg.clear(); ws_dyn.clear(); ws_tracks.clear(); ws_done.clear(); ws_next_id = 1; ws_dirty = true; ws_last_serial = ~0ull;
+            ws_level = level; ws_reg.clear(); ws_live_gens.clear(); ws_dyn.clear(); ws_tracks.clear(); ws_done.clear(); ws_next_id = 1; ws_dirty = true; ws_last_serial = ~0ull;
         }
         if (f.serial == ws_last_serial) return;
         ws_last_serial = f.serial;
@@ -281,7 +283,8 @@
                 if (dyn.size() < 20) dyn.push_back(s);
                 continue;
             }
-            // a static object joins the registry once (per node and level of detail)
+            // a static object joins the registry once (per node and level of detail), when all its textures are known
+            if (wm.partial) continue;
             const uint64_t key = (uint64_t(o.node) << 32) ^ o.lodrec;
             if (!ws_done.emplace(key, 1).second) continue;
             for (const auto& cl : wm.clusters) {
@@ -298,6 +301,19 @@
             const float lo[3] = {gen.position[0] - r, gen.position[1], gen.position[2] - r}, hi[3] = {gen.position[0] + r, gen.position[1] + 2 * r, gen.position[2] + r};
             ws_add_static(kGenerator, lo, hi);
         }
+        if (f.state.game_state == 0x400Fu)                              // a destroyed generator falls silent (the tracker lists live ones in play only)
+            std::erase_if(ws_reg, [&](const Source& s) {
+                if (s.kind != kGenerator) return false;
+                for (const auto& gen : f.gore.generators) {
+                    const float* p = gen.position;
+                    if (p[0] < s.lo[0] || p[0] > s.hi[0] || p[1] < s.lo[1] || p[1] > s.hi[1] || p[2] < s.lo[2] || p[2] > s.hi[2]) continue;
+                    ws_live_gens.insert(s.id);
+                    return false;
+                }
+                if (!ws_live_gens.erase(s.id)) return false;               // known by its texture only, never by the tracker
+                ws_dirty = true;
+                return true;
+            });
         for (auto& s : ws_reg)                                           // a pool wider than 60 units is open water
             if (s.kind == kPool && (s.hi[0] - s.lo[0] > 60.0f || s.hi[2] - s.lo[2] > 60.0f)) { s.kind = kSea; ws_dirty = true; }
         Source edges[4];

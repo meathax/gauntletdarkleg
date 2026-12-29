@@ -93,18 +93,7 @@ void fx_begin_frame(const GuestRam& ram, const SceneFrame& f, const ViewState& v
     ++fxr.frame;
     const float now = f.state.game_time + fxr.test_dt * static_cast<float>(fxr.frame);
 
-    fxr.dt = 0.0f;
-    fxr.reset_pool = false;
-    if (fxr.last_time > -1.0e8f) {
-        const float d = now - fxr.last_time;
-        if (d < -1.0f || d > 2.0f) { fxr.reset_pool = true; fxr.book.clear(); fxr.feet.clear(); fxr.converted_marks.clear(); }
-        else fxr.dt = std::clamp(d, 0.0f, 0.05f);
-    } else fxr.reset_pool = true;
-    const bool new_level = f.gore.epoch != fxr.epoch;
-    if (new_level) {
-        fxr.epoch = f.gore.epoch;
-        fxr.decals.clear(); fxr.converted_marks.clear(); fxr.feet.clear();
-    }
+    fxr.begin_time(now, f.gore.epoch);
     if (pane_slot <= 1) {   // the whole picture, or its first split-screen pane
         ++fxr.pictures;
         fxr.spawn_dt = fxr.dt;
@@ -113,18 +102,15 @@ void fx_begin_frame(const GuestRam& ram, const SceneFrame& f, const ViewState& v
         fxr.pane_focus_count = 0;
         fxr.book.begin_picture(fxr.frame);
     }
-    fxr.last_time = now;
-    fxr.now = now;
     fxr.decals.expire(now);
     fxr.book.prune(fxr.frame);
     fxr.groups.clear();
     fxr.replaced.clear();
-    if (fxr.reset_pool) fxr.torch_age.clear();
-    else if (fxr.torch_age.size() > 256)
+    if (fxr.torch_age.size() > 256)
         for (auto it = fxr.torch_age.begin(); it != fxr.torch_age.end();) it = (fxr.frame - it->second.second > 30u) ? fxr.torch_age.erase(it) : std::next(it);
     fxr.spawned = 0;
     fxr.ran[ctx_index] = 0;
-    blast_begin(fxr.reset_pool || new_level);
+    blast_begin(fxr.reset_pool);
     fx_gather(ram, f, v);
     blast_collect(f, v);
     fxr.last_weather = cur_weather.kind;

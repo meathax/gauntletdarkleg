@@ -5,6 +5,9 @@
 //        writes OUT_PREFIX_NNN.png: the hero layer of the 4:3 picture (RGBA, straight alpha) at WxH, N frames at F fps
 //        --skin DIR: a secret code character's model (e.g. sum, nin) replaces the base class model
 //        (the same timeline the game uses: front-facing heroes, cursor swaps, the chosen flourish), and prints the GPU time.
+//   gdl_select3d_tool --disk IMG fit CLASS[,CLASS...] [--perform DIR] [--time SECONDS]
+//        the room a hero takes while idle (game pixels from the column's centre and the feet, at scale 1) for turns of
+//        the body from -60 to 60 degrees: the numbers behind the framing table of select_stage.cpp
 #include "hero_rig.h"
 #include "hero_perform.h"
 #include "select_stage.h"
@@ -39,8 +42,58 @@ struct Cfg {
     struct Switch { int p; double t; int c; };
     std::vector<Switch> switches;
     int shading = 2;
+    std::string skin;                // a secret code character's model directory ("sum") for classes 0..7
     std::string perform;             // folder of the new performances; empty: the arcade's animation
 };
+
+// One hero in the third column, where there is room on both sides; his silhouette from the depth buffer.
+int fit(const Cfg& c, const std::string& list, scene::FileSource& files, HeroStore& store) {
+    const Rect band{0.0f, kBandTop, 512.0f, kBandBottom};
+    const uint32_t w = 512, h = uint32_t(band.h());
+    scene::TextureSource textures(&files);
+    scene_render::RenderOptions ro;
+    ro.width = w; ro.height = h; ro.aspect = float(w) / float(h);
+    ro.msaa = 1; ro.mips = true; ro.hud = false; ro.particles = false; ro.fog = false; ro.character_shading = c.shading;
+    ro.rt_level = 0; ro.rt_gi_level = 0; ro.path_tracing = 0; ro.sync = true; ro.gamma = true;
+    if (const char* cache = std::getenv("GDL_SHADER_CACHE")) if (*cache) ro.shader_cache_dir = cache;
+    scene_render::SceneRenderer renderer(ro, &textures);
+    scene_render::Offscreen off(renderer.device(), renderer.queue(), w, h);
+    scene::HeroPerformer performer;
+    if (!c.perform.empty()) performer.open(c.perform);
+    const double seconds = c.t0 > 0 ? c.t0 : 9.0;
+    for (size_t at = 0; at < list.size();) {
+        const size_t end = std::min(list.find(',', at), list.size());
+        const int cls = std::atoi(list.substr(at, end - at).c_str());
+        at = end + 1;
+        double clock = 0;
+        for (int turn = -30; turn <= 30; turn += 15) {
+            std::vector<float> left, right, top;
+            for (double t = 0; t < seconds; t += 0.45) {
+                Request::Column cols[4];
+                cols[2].cls = cls; cols[2].colour = 2;
+                cols[2].pose.cls = cls; cols[2].pose.raw = true; cols[2].pose.yaw = float(turn) * 0.0174532925f;
+                cols[2].pose.anim_time = t; cols[2].pose.clock = clock += 0.45;
+                scene::SceneFrame f;
+                int shown[4];
+                build_stage_frame(store, files, cols, renderer.game_width(), !std::getenv("GDL_HD_HEROES") || std::strcmp(std::getenv("GDL_HD_HEROES"), "0"), f, shown, c.perform.empty() ? nullptr : &performer);
+                scene_render::FrameInfo info;
+                renderer.render(store.guest(), f, nullptr, nullptr, off.targets(false), &info);
+                std::vector<uint8_t> colour, layer; std::vector<float> motion, depth;
+                off.read(colour, motion, depth, layer, 1 | 8);
+                int x0 = int(w), x1 = -1, y0 = int(h);
+                for (int y = 0; y < int(h); ++y) for (int x = 0; x < int(w); ++x)
+                    if (depth[size_t(y) * w + size_t(x)] > 0) { x0 = std::min(x0, x); x1 = std::max(x1, x + 1); y0 = std::min(y0, y); }
+                if (x1 < 0) continue;
+                left.push_back(pane_centre(2) - float(x0)); right.push_back(float(x1) - pane_centre(2));
+                top.push_back(make_stage(5.6f).feet_row - (band.y0 + float(y0)));
+            }
+            const auto most = [](std::vector<float>& v) { std::sort(v.begin(), v.end()); return v.empty() ? 0.0f : v[(v.size() - 1) * 95 / 100]; };
+            std::printf("fit %d %d %.0f %.0f %.0f\n", cls, turn, most(left), most(right), most(top));
+        }
+        std::fflush(stdout);
+    }
+    return 0;
+}
 
 } // namespace
 
@@ -60,7 +113,7 @@ static int tool_main(int argc, char** argv) {
         else if (a == "--class") { int p = 0, k = 0; std::sscanf(next().c_str(), "%d=%d", &p, &k); if (p >= 1 && p <= 4) c.classes[p - 1] = k; }
         else if (a == "--chosen") { int p = 0; double t = 0; std::sscanf(next().c_str(), "%d@%lf", &p, &t); c.chosen_player = p - 1; c.chosen_at = t; }
         else if (a == "--switch") { Cfg::Switch s{}; std::sscanf(next().c_str(), "%d@%lf=%d", &s.p, &s.t, &s.c); s.p -= 1; c.switches.push_back(s); }
-        else if (a == "--skin") set_skin_override(next());
+        else if (a == "--skin") c.skin = next();
         else if (a == "--perform") c.perform = next();
         else if (a == "--shading") { const std::string s = next(); c.shading = s == "off" ? 0 : s == "enhanced" ? 1 : 2; }
         else pos.push_back(a);
@@ -94,6 +147,7 @@ static int tool_main(int argc, char** argv) {
             std::printf("  obj %08x depth %u path %u type %d r %.2f at %.2f %.2f %.2f flags %08x\n", o.obj_id, o.depth, o.path, o.mesh_type, o.radius, o.world[9], o.world[10], o.world[11], o.flags);
         return 0;
     }
+    if (c.cmd == "fit" && pos.size() > 1) return fit(c, pos[1], files, store);
     if (c.cmd != "render" || pos.size() < 2) { std::fprintf(stderr, "unknown command\n"); return 2; }
     c.out = pos[1];
     bool any = false;
@@ -110,9 +164,13 @@ static int tool_main(int argc, char** argv) {
     ro.msaa = 1; ro.aniso = 16; ro.mips = true; ro.hud = false; ro.particles = false; ro.fog = false;
     ro.character_shading = c.shading; ro.material_model = 1; ro.pbr_texture_detail = 1; ro.environment_lighting = 1; ro.geometry_detail = 1;
     ro.rt_level = 0; ro.rt_gi_level = 0; ro.path_tracing = 0; ro.sync = true; ro.gamma = true;
+    if (const char* cache = std::getenv("GDL_SHADER_CACHE")) if (*cache) ro.shader_cache_dir = cache;
     scene_render::SceneRenderer renderer(ro, &textures);
+    renderer.set_hero_stage({}, 16);
     scene_render::Offscreen off(renderer.device(), renderer.queue(), iw, ih);
     const float game_w = renderer.game_width();
+    const char* models = std::getenv("GDL_HD_HEROES");
+    const bool new_models = !models || std::string(models) != "0";
     std::printf("internal %ux%u (game width %.1f) for a band of %ux%u\n", iw, ih, game_w, bw, bh);
 
     ColumnAnim anims[4];
@@ -126,12 +184,12 @@ static int tool_main(int argc, char** argv) {
             int cls = c.classes[p];
             for (const auto& sw : c.switches) if (sw.p == p && now >= sw.t) cls = sw.c;
             const bool chosen = c.chosen_player == p && now >= c.chosen_at;
-            cols[p].colour = p; cols[p].level = c.level; cols[p].cls = cls;
+            cols[p].colour = p; cols[p].level = c.level; cols[p].cls = cls; cols[p].skin = c.skin;
             cols[p].pose = column_update(anims[p], cls, chosen, now);
         }
         scene::SceneFrame f;
         int shown[4];
-        build_stage_frame(store, files, cols, game_w, f, shown, c.perform.empty() ? nullptr : &performer);
+        build_stage_frame(store, files, cols, game_w, new_models, f, shown, c.perform.empty() ? nullptr : &performer);
         for (int p = 0; p < 4; ++p) if (cols[p].cls >= 0 && shown[p] < 0) { std::fprintf(stderr, "hero %d failed: %s\n", cols[p].cls, store.error().c_str()); return 1; }
         scene_render::FrameInfo info;
         renderer.render(store.guest(), f, nullptr, nullptr, off.targets(false), &info);

@@ -8,6 +8,7 @@
 #include "endianness.h"
 #include "voodoo_tables.h"
 #include "voodoo_tables.inc"
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -104,11 +105,34 @@ public:
     void wait(char const* reason="unspecified") {
         const bool had=work_pending;
         voodoo_renderer::wait(reason);
-        if(had){work_pending=false;if(after_reset)after_reset();}
+        if(had){
+            work_pending=false;
+            queued_outfits.clear();
+            if(after_reset)after_reset();
+        }
     }
     u32 enqueue_fastfill(poly_data& poly) {work_pending=true;return voodoo_renderer::enqueue_fastfill(poly);}
     VoodooRaster::PixelMode mode=VoodooRaster::PixelMode::full;
     voodoo_regs* tmu_regs[2]={nullptr,nullptr};
+    const u8* tmu_begin[2]={};
+    uint32_t tmu_tex_gen[2]={1,1};
+    std::vector<std::shared_ptr<const outfits::Image>> queued_outfits;
+    const outfits::Image* outfit(unsigned unit,rasterizer_texture* texture) {
+        if(!texture)return nullptr;
+        auto& regs=*tmu_regs[unit];
+        const u32 mode=regs.read(voodoo_regs::reg_textureMode),tlod=regs.read(voodoo_regs::reg_tLOD);
+        const u32 lod=(tlod&63)>>2;
+        if(lod>8 || (tlod&((1u<<19)|(1u<<24))))return nullptr; // split and multi-base textures
+        const auto* raw=texture->write_ptr(lod,0,0,1);
+        const auto* end=tmu_begin[unit]+tmu_bytes;
+        if(raw<tmu_begin[unit]||raw>=end)return nullptr;
+        const auto* ncc=regs.subset(voodoo_regs::reg_nccTable+(BIT(mode,5)?12u:0u));
+        auto image=outfits::lookup(unit,regs.read(voodoo_regs::reg_texBaseAddr),mode,tlod,tmu_tex_gen[unit],raw,end-raw,ncc);
+        if(!image)return nullptr;
+        // Polygon storage is a raw pool. Keep ownership here until wait() drains the workers.
+        if(queued_outfits.empty()||queued_outfits.back()!=image)queued_outfits.push_back(std::move(image));
+        return queued_outfits.back().get();
+    }
     u64 tests_only_textured=0,tests_only_untextured=0,setup_out_of_range=0,setup_saturated=0,unclipped_clipped=0;
     bool force_pixels=false;    // register-path triangles and fast fills
     // No pixel work is queued for count-only triangles. The upstream
@@ -188,6 +212,10 @@ public:
         // GPU renderer, whose triangles are all count-only) rebuild both TMUs' tables: compute_ncc and texture
         // recompute were ~3% of the simulation thread (2026-12-17 profile).
         if((mode==VoodooRaster::PixelMode::full&&!suppress_colour)||force_pixels) {
+            if(outfits::lookup && !fbi_regs->fbz_mode().enable_chromakey()){
+                poly.outfit[0]=outfit(0,poly.tex0);
+                poly.outfit[1]=outfit(1,poly.tex1);
+            }
             work_pending=true;
             const u32 pixels=voodoo_renderer::enqueue_triangle(poly,vert);
             if(count_check) {
@@ -363,6 +391,13 @@ struct VoodooRaster::Impl {
     thread_stats_block m_lfb_stats{};
     std::unique_ptr<RasterRenderer> m_renderer;
     raster_work::Queue* work_queue=nullptr;
+    // Every draw copies its state, so queued pixel work survives register writes; queue_draw() flushes where the
+    // row buckets of the polygon manager would no longer order two draws. GDL_RASTER_DEFER=0 waits at every write.
+    bool defer_draws=true;
+    struct QueuedTarget{u32 dest=0,aux=0;bool flip=false,safe=false;u64 dest_begin=0,dest_end=0,aux_begin=0,aux_end=0;};
+    mutable QueuedTarget m_queued;
+    void queue_draw(QueuedTarget next) const;
+    bool must_drain(glide::RegisterHandler handler,u32 index,u32 value) const;
     struct Stats {
         u64 m_texture_mode[16]{},m_triangles=0,m_lfb_reads=0,m_lfb_writes=0,m_tex_writes=0;
         void add_emulation_stats(const thread_stats_block&){}
@@ -407,8 +442,18 @@ VoodooRaster::Impl::Impl(){
     m_renderer->fbi_regs=&m_reg;
     // Repair of the reference's texture/palette fault (see RasterRenderer::wait); GDL_VOODOO_TABLE_FIX=0 turns it off.
     {const char* fix=std::getenv("GDL_VOODOO_TABLE_FIX");
-     if(!(fix&&*fix=='0'))m_renderer->after_reset=[this]{for(auto& unit:m_tmu)unit.post_load();};}
+     // Without the repair the picture depends on where the resets fall: keep the original ones.
+     if(fix&&*fix=='0')defer_draws=false;
+     else m_renderer->after_reset=[this]{for(auto& unit:m_tmu)unit.post_load();};}
+    {const char* defer=std::getenv("GDL_RASTER_DEFER");if(defer&&*defer=='0')defer_draws=false;}
     m_renderer->tmu_regs[0]=&m_tmu[0].regs();m_renderer->tmu_regs[1]=&m_tmu[1].regs();
+    for(unsigned i=0;i<2;++i)m_renderer->tmu_begin[i]=tex[i].data();
+    {
+        static std::atomic<uint32_t> next_tmu_seed{1};
+        const uint32_t seed=next_tmu_seed.fetch_add(1u,std::memory_order_relaxed);
+        m_renderer->tmu_tex_gen[0]=(seed<<20)|1u;
+        m_renderer->tmu_tex_gen[1]=(seed<<20)|1u;
+    }
     if(const char* selftest=std::getenv("GDL_VOODOO_COUNT_SELFTEST")) {
         static std::once_flag once;
         std::call_once(once,[&]{m_renderer->selftest(std::strtoull(selftest,nullptr,10));});
@@ -425,6 +470,39 @@ void VoodooRaster::Impl::check_region(u32 offset,u32 x,u32 y,u32 width,u32 heigh
     if(offset==~0u || (offset&1) || !pitch || u64(x)+width>pitch ||
        u64(offset)+2*((u64(y)+height-1)*pitch+x+width)>fb.size())
         unsupported("framebuffer rectangle exceeds the configured memory layout");
+}
+// Called before a draw is queued. Buckets order work by screen row, which orders the memory only while all queued
+// draws use the same buffers and row direction and no colour row overlaps a depth row.
+void VoodooRaster::Impl::queue_draw(QueuedTarget next) const{
+    if(m_renderer->work_pending){
+        auto& q=m_queued;
+        const auto overlap=[](u64 a,u64 b,u64 c,u64 d){return a<b&&c<d&&a<d&&c<b;};
+        if(q.dest!=next.dest||q.aux!=next.aux||q.flip!=next.flip||q.safe!=next.safe||
+           (next.safe&&(overlap(next.dest_begin,next.dest_end,q.aux_begin,q.aux_end)||overlap(next.aux_begin,next.aux_end,q.dest_begin,q.dest_end))))
+            m_renderer->wait("draw target change");
+        else{
+            const auto merge=[](u64& begin,u64& end,u64 b,u64 e){if(b>=e)return;if(begin>=end){begin=b;end=e;}else{begin=std::min(begin,b);end=std::max(end,e);}};
+            merge(next.dest_begin,next.dest_end,q.dest_begin,q.dest_end);
+            merge(next.aux_begin,next.aux_end,q.aux_begin,q.aux_end);
+        }
+    }
+    m_queued=next;
+    raster_work::set_draw_safety(work_queue,next.safe);
+}
+// Registers that queued pixel work still reads live, or that move the framebuffer. Texture memory and LFB accesses
+// drain in their own routines. write_fog's own wait is the upstream one, which skips after_reset: drain here first.
+bool VoodooRaster::Impl::must_drain(glide::RegisterHandler handler,u32 index,u32 value) const{
+    using H=glide::RegisterHandler;
+    if(!defer_draws)return true;
+    switch(handler){
+    case H::passive:return index==voodoo_regs::reg_chromaRange&&m_reg.read(index)!=value;
+    case H::fastfill:case H::triangle:case H::begin_tri:case H::draw_tri:
+    case H::fpassive_4:case H::fpassive_12:case H::starts:case H::startt:case H::dsdx:case H::dtdx:case H::dsdy:case H::dtdy:
+    case H::fstarts:case H::fstartt:case H::fdsdx:case H::fdtdx:case H::fdsdy:case H::fdtdy:
+    case H::startw:case H::dwdx:case H::dwdy:case H::fstartw:case H::fdwdx:case H::fdwdy:
+    case H::texture:case H::palette:case H::sargb:return false;
+    default:return true;
+    }
 }
 bool VoodooRaster::Impl::check_draw(bool fixed_triangle,bool fastfill) const{
     const auto mode=m_reg.fbz_mode();
@@ -460,7 +538,17 @@ bool VoodooRaster::Impl::check_draw(bool fixed_triangle,bool fastfill) const{
         if(aliases(top)||(triangle_rows&&aliases(m_reg.clip_top())))
             parallel_safe=false;
     }
-    raster_work::set_draw_safety(work_queue,parallel_safe);
+    {
+        QueuedTarget next{dest,m_auxoffs,bool(mode.y_origin()),parallel_safe};
+        if(height&&m_reg.clip_right()>m_reg.clip_left()){
+            const u64 pitch=m_renderer->rowpixels();
+            const u32 low=triangle_rows?std::min(top,u32(m_reg.clip_top())):top,high=(triangle_rows?std::max(top,u32(m_reg.clip_top())):top)+height;
+            const u64 begin=2*(low*pitch+m_reg.clip_left()),end=2*((high-1)*pitch+m_reg.clip_right());
+            next.dest_begin=dest+begin;next.dest_end=dest+end;
+            if(auxiliary_used){next.aux_begin=m_auxoffs+begin;next.aux_end=m_auxoffs+end;}
+        }
+        queue_draw(next);
+    }
     if(fixed_triangle&&!mode.enable_clipping()){
         setup_vertex v[3]{};v[0].x=m_reg.ax()/16.0f;v[0].y=m_reg.ay()/16.0f;v[1].x=m_reg.bx()/16.0f;v[1].y=m_reg.by()/16.0f;v[2].x=m_reg.cx()/16.0f;v[2].y=m_reg.cy()/16.0f;
         if(check_vertex_bounds(v)){log_setup_event("GDL_SETUP_UNCLIPPED_V1",v);return true;}
@@ -665,9 +753,9 @@ u32 VoodooRaster::Impl::write(u16 encoded,u32 value){
     u32 chips=(encoded>>8)&15;if(!chips)chips=7;chips&=info.chips;
     value&=info.mask;
     const glide::RegisterHandler handler=info.id;
-    // Complete outstanding pixel work before changing shared live fog/palette/
-    // memory layout. Per-draw state is still captured by upstream poly_data.
-    m_renderer->wait("register replay boundary");
+    // Complete outstanding pixel work before changing state it shares. Per-draw state is captured by upstream
+    // poly_data, so most writes need no wait (one per write left batches too small for the worker threads).
+    if(must_drain(handler,index,value))m_renderer->wait("register replay boundary");
     using H=glide::RegisterHandler;
     switch(handler){
     case H::fastfill:
@@ -711,12 +799,18 @@ u32 VoodooRaster::Impl::write(u16 encoded,u32 value){
         if(index==voodoo_regs::reg_fbiInit1||index==voodoo_regs::reg_fbiInit2||index==voodoo_regs::reg_fbiInit5||index==voodoo_regs::reg_fbiInit6)recompute_video_memory();
         if(index==voodoo_regs::reg_fbiInit3)m_renderer->set_yorigin(m_reg.fbi_init3().yorigin_subtract());
         return 0;
+    case H::palette:{
+        const u32 cost=reg_palette_w(chips,index,value);
+        if(chips&2u)++m_renderer->tmu_tex_gen[0];
+        if(chips&4u)++m_renderer->tmu_tex_gen[1];
+        return cost;
+    }
 #define REG_DISPATCH(n) case H::n:return reg_##n##_w(chips,index,value);
     REG_DISPATCH(passive) REG_DISPATCH(fpassive_4) REG_DISPATCH(fpassive_12)
     REG_DISPATCH(starts) REG_DISPATCH(startt) REG_DISPATCH(dsdx) REG_DISPATCH(dtdx) REG_DISPATCH(dsdy) REG_DISPATCH(dtdy)
     REG_DISPATCH(fstarts) REG_DISPATCH(fstartt) REG_DISPATCH(fdsdx) REG_DISPATCH(fdtdx) REG_DISPATCH(fdsdy) REG_DISPATCH(fdtdy)
     REG_DISPATCH(startw) REG_DISPATCH(dwdx) REG_DISPATCH(dwdy) REG_DISPATCH(fstartw) REG_DISPATCH(fdwdx) REG_DISPATCH(fdwdy)
-    REG_DISPATCH(texture) REG_DISPATCH(palette) REG_DISPATCH(fogtable) REG_DISPATCH(sargb) REG_DISPATCH(nop)
+    REG_DISPATCH(texture) REG_DISPATCH(fogtable) REG_DISPATCH(sargb) REG_DISPATCH(nop)
 #undef REG_DISPATCH
     default:break;
     }
@@ -785,6 +879,7 @@ void VoodooRaster::Impl::write_texture_bounded(u32 word_offset,u32 value){
     const u8* start=texture.write_ptr(lod,ts,tt,bytes);
     if(start<tex[tmu].data()||size_t(start-tex[tmu].data())+4>tex[tmu].size())unsupported("texture download crosses the selected TMU allocation");
     internal_texture_w(word_offset,value);
+    ++m_renderer->tmu_tex_gen[tmu];
 }
 u32 VoodooRaster::Impl::read_lfb_bounded(u32 word_offset){
     const auto mode=m_reg.lfb_mode();const u32 selection=mode.read_buffer_select();
@@ -985,7 +1080,7 @@ void VoodooRaster::state(gdl::StateArchive& ar) {
        std::any_of(std::begin(p.m_rgboffs),std::end(p.m_rgboffs),[](u32 o){return o!=~0u&&o>=fb_bytes;})||
        (p.m_auxoffs!=~0u&&p.m_auxoffs>=fb_bytes))
         throw std::runtime_error("invalid framebuffer checkpoint");
-    if(ar.reading()){for(auto& t:p.m_tmu)t.post_load();p.m_video_changed=true;}
+    if(ar.reading()){for(auto& t:p.m_tmu)t.post_load();++p.m_renderer->tmu_tex_gen[0];++p.m_renderer->tmu_tex_gen[1];++p.texture_writes;p.m_video_changed=true;}
 }
 std::vector<uint32_t> VoodooRaster::gpu_checkpoint() {
     static_assert(sizeof(rgb_t)==4&&sizeof(setup_vertex)==14*sizeof(float));

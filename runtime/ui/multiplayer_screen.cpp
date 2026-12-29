@@ -26,6 +26,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -1214,9 +1215,17 @@ void MultiplayerScreen::draw_browser(float scale) {
                device, false, &prompt_rects);
     const int clicked = L::prompt_clicks(prompt_rects);
     if (clicked >= 0 && clicked < int(prompts.size()) && dialog_ == Dialog::None) {
-        const auto p = prompts[size_t(clicked)].glyph;
+        const auto &pr = prompts[size_t(clicked)];
+        const auto p = pr.glyph;
         if (p == theme::Prompt::Back) close();
-        else if (p == theme::Prompt::Extra && idle) search();
+        else if (pr.key && std::strcmp(pr.key, "F1") == 0) {
+            SDL_Event ev{};
+            ev.type = SDL_EVENT_KEY_DOWN;
+            ev.key.down = true;
+            ev.key.scancode = SDL_SCANCODE_F1;
+            ev.key.key = SDLK_F1;
+            SDL_PushEvent(&ev);
+        } else if (p == theme::Prompt::Extra && idle) search();
         else if (p == theme::Prompt::Alternate && idle) quick_play();
         else if (p == theme::Prompt::Start && idle) open_dialog(Dialog::Host);
         else if (p == theme::Prompt::PagePrev && idle) select_network(!lan_);
@@ -1446,8 +1455,27 @@ void MultiplayerScreen::draw_lobby(float scale) {
     if (device == L::Device::Keyboard)
         prompts.erase(std::remove_if(prompts.begin(), prompts.end(), [](const L::Prompt &p) { return p.key && !*p.key; }), prompts.end());
     const float ph = ui::px(24);
+    std::vector<ImRect> prompt_rects;
     L::prompts(list, ImVec2(footer.Min.x, footer.Min.y + std::round((footer.GetHeight() - ph) * 0.5f)), ph,
-               std::max(0.0f, leave_x - footer.Min.x - ui::px(12)), prompts, device);
+               std::max(0.0f, leave_x - footer.Min.x - ui::px(12)), prompts, device, false, &prompt_rects);
+    const int clicked = L::prompt_clicks(prompt_rects);
+    if (clicked >= 0 && clicked < int(prompts.size()) && dialog_ == Dialog::None) {
+        const auto &pr = prompts[size_t(clicked)];
+        const auto p = pr.glyph;
+        if (p == theme::Prompt::Back) {
+            if (state_.in_game) done_ = true;
+            else request_leave();
+        } else if (pr.key && std::strcmp(pr.key, "F1") == 0) {
+            SDL_Event ev{};
+            ev.type = SDL_EVENT_KEY_DOWN;
+            ev.key.down = true;
+            ev.key.scancode = SDL_SCANCODE_F1;
+            ev.key.key = SDLK_F1;
+            SDL_PushEvent(&ev);
+        } else if (p == theme::Prompt::Start && can_launch() && !state_.busy) {
+            dispatch(Action::Launch);
+        }
+    }
 }
 
 void MultiplayerScreen::draw_dialog(float scale) {

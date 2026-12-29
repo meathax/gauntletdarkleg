@@ -386,13 +386,13 @@ no game data and no upscaled frames are shipped.
 ## Epic Online Services
 
 This application integrates the Epic Online Services (EOS) SDK for Internet
-lobbies and peer-to-peer transport. EOS SDK and its Windows shipping runtime
+lobbies and peer-to-peer transport. EOS SDK and its Windows and Linux shipping runtimes
 are copyright Epic Games, Inc. and provided under the Epic Online Services
 Developer Agreement. Epic Online Services is not the game's publisher.
 
-The unmodified Windows x64 `EOSSDK-Win64-Shipping.dll` is staged from the
-project's EOS SDK 1.19.2.1 installation. Its exact version and SHA-256 are
-recorded in `third_party/eos_runtime.json`; packaging rejects a different binary.
+The unmodified Windows x64 `EOSSDK-Win64-Shipping.dll` and Linux x64
+`libEOSSDK-Linux-Shipping.so` are staged from the project's EOS SDK 1.19.2.1
+installation. Exact versions and SHA-256 values are recorded in `third_party/eos_runtime.json`; packaging rejects a different binary.
 Product/deployment client configuration is local to the player and is never
 included in this package.
 
@@ -411,3 +411,9 @@ Unmodified C 7z/LZMA/LZMA2/BCJ2/Bra/Delta decoder sources from Igor Pavlov's off
 (`https://www.7-zip.org/a/lzma2602.7z`, pinned in `third_party/PINS.md`). Placed in the public domain by Igor Pavlov
 (`third_party/lzma_sdk/LICENSE.txt`). Compiled into the full Windows ZIP launcher (`tools/package/full_windows/pack.py`)
 so offline extraction works on Windows 10 and 11 without relying on Windows `tar.exe`.
+
+## bc7enc and rgbcx (full Windows package launcher, `third_party/bc7enc/`)
+
+BC7 and BC4/BC5 block encoders by Richard Geldreich, Jr. from https://github.com/richgel999/bc7enc_rdo (MIT,
+`third_party/bc7enc/LICENSE`), unchanged. The launcher rebuilds the hero and effect textures with them on first start, from
+pictures it decodes with dav1d (BSD-2-Clause, `third_party/dav1d/COPYING`).

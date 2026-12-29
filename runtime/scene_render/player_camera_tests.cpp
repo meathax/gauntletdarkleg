@@ -4,6 +4,7 @@
 // --trace: prints the response curves (time, value) used to tune the feel.
 #include "player_camera.h"
 #include "first_person_camera.h"
+#include "scene_draw_distance.h"
 #include "scene_interp.h"
 #include "foot_trail.h"
 
@@ -178,7 +179,7 @@ int main(int argc, char** argv) {
             auto f=source;
             CHECK(rig.apply(ram,f,0,0,0,0,683),"missing eye for character %d",i);
             CHECK(f.first_person_slot==0 && f.view.cam_matrix[10]>20 && f.view.cam_matrix[10]<23,"eye height %d",i);
-            CHECK(std::fabs(f.view.xscale-261.91f)<.1f,"105 degree first-person lens");
+            CHECK(std::fabs(f.view.xscale-312.77f)<.1f && std::fabs(f.view.yscale-312.77f)<.1f,"95 degree first-person lens");
             const bool near_bomb=hero.kind==7;
             CHECK(f.draw_order.size()==(near_bomb?6u:7u) && !f.objects[0].first_person_arm,"original arm chain %d",i);
             if(near_bomb)CHECK(std::find(f.draw_order.begin(),f.draw_order.end(),3)==f.draw_order.end(),
@@ -189,7 +190,7 @@ int main(int argc, char** argv) {
                 CHECK(f.objects[k].model_view==mat_concat(f.first_person_view,source.objects[k].world),
                       "arm and equipment must use the same lens");
             }
-            for(float angle:{70.f,115.f}){
+            for(float angle:{75.f,120.f}){
                 fov.store(angle);
                 auto other=source;
                 FirstPersonCamera test;
@@ -201,10 +202,10 @@ int main(int argc, char** argv) {
                         CHECK(std::abs(a*f.objects[k].model_view[j]-b*other.objects[k].model_view[j])<.001f,"arcade arm FOV drift");
                 }
             }
-            fov.store(115);
+            fov.store(120);
             f=source;
-            CHECK(rig.apply(ram,f,0,.016,0,0,683)&&f.view.xscale<220,"first-person FOV setting");
-            fov.store(105);
+            CHECK(rig.apply(ram,f,0,.016,0,0,683)&&std::fabs(f.view.xscale-197.07f)<.1f,"first-person FOV setting");
+            fov.store(95);
         }
         // Exercise non-contiguous seats, full-width lower panes and all
         // quadrants. Each player sees their own arms and everyone else's body.
@@ -246,8 +247,10 @@ int main(int argc, char** argv) {
                 eye.update(source,k,.05,i%2?1:-1,0,source.split_cam[k]);
                 auto f=source;
                 eye.project_pane(ram,f,pane,1920,1080,683,false);
+                const float pane_h_ratio=float(pane.h)/1080.f,pane_w=683.f*float(pane.w)/1920.f;
+                const float want_focal=std::max(312.77436f*pane_h_ratio,.5f*pane_w/1.73205081f);
                 CHECK(f.first_person_slot==k && std::fabs(f.view.cam_matrix[9]-10*k)<.001f,"wrong hero position");
-                CHECK(std::fabs(f.view.xscale-261.914f*pane.zoom)<.01f,"wrong split lens");
+                CHECK(std::fabs(f.view.xscale-want_focal)<.05f && std::fabs(f.view.yscale-want_focal)<.05f,"wrong split lens");
                 CHECK(std::fabs((f.view.xcenter-256.f)/683+.5f-(pane.x+.5f*pane.w)/1920)<1e-5f &&
                       std::fabs(1-f.view.ycenter/384-(pane.y+.5f*pane.h)/1080)<1e-5f,"off-centre projection");
                 CHECK(views[k].cx.load()==(pane.x+.5f*pane.w)/1920 && views[k].cy.load()==(pane.y+.5f*pane.h)/1080,
@@ -306,6 +309,109 @@ int main(int argc, char** argv) {
         split::g_view_mask.store(0);
         active.store(0);
         split::g_layout_mode.store(split::kLayoutAuto);
+        // Single-screen Hor+ HFOV/VFOV across 16:9, 4:3 and 21:9, plus splitscreen
+        // pane HFOV cap, natural VFOV and non-double-shrunk viewmodel framing.
+        {
+            constexpr float rad2deg=180.f/pi;
+            auto fov_deg=[&](float span,float scale){return 2.f*std::atan(.5f*span/scale)*rad2deg;};
+            fov.store(95.f);
+            struct AspectCase { const char* name; float game_w, want_hfov, want_vfov; };
+            for(const auto& c:std::array<AspectCase,3>{{
+                {"16:9", 384.f*16.f/9.f, 95.0f, 63.09f},
+                {"4:3",  512.f,          78.62f, 63.09f},
+                {"21:9", 384.f*2560.f/1080.f, 111.01f, 63.09f},
+            }}){
+                auto f=source;
+                f.view.xscale=420.f; f.view.yscale=360.f; // non-square arcade input must still yield square FP focal length
+                FirstPersonCamera eye;
+                CHECK(eye.apply(ram,f,0,0,0,0,c.game_w),"single-screen %s eye",c.name);
+                CHECK(std::fabs(f.view.xscale-f.view.yscale)<1e-4f,"FP xscale/yscale diverged on %s",c.name);
+                const float hfov=fov_deg(c.game_w,f.view.xscale),vfov=fov_deg(384.f,f.view.yscale);
+                CHECK(std::fabs(hfov-c.want_hfov)<.15f,"single-screen %s HFOV %.2f != %.2f",c.name,hfov,c.want_hfov);
+                CHECK(std::fabs(vfov-c.want_vfov)<.15f,"single-screen %s VFOV %.2f != %.2f",c.name,vfov,c.want_vfov);
+            }
+            // Minimal HUD (band=false) avoids the 0.88x shrink and +0.12 lift reserved for arcade bottom plates.
+            {
+                auto with_band=source,no_band=source;
+                FirstPersonCamera eye;
+                CHECK(eye.update(source,0,0,0,0,still),"hud band eye");
+                eye.project(ram,with_band,384.f*16.f/9.f,1.f,256.f,192.f,384.f,true);
+                eye.project(ram,no_band,384.f*16.f/9.f,1.f,256.f,192.f,384.f,false);
+                CHECK(with_band.first_person_lift>.1f && with_band.first_person_zoom<.9f,"arcade HUD viewmodel band");
+                CHECK(no_band.first_person_lift==0.f && std::fabs(no_band.first_person_zoom-1.f)<1e-4f,"minimal HUD viewmodel unshrunk");
+            }
+            // Splitscreen 2P side-by-side (16:9), 2P stacked (16:9 & 21:9), and 4P quadrants (16:9).
+            struct SplitCase { const char* name; unsigned mask; int mode; unsigned w, h; float fov_set, min_vfov, max_vfov, min_vm_zoom; };
+            for(const auto& c:std::array<SplitCase,6>{{
+                {"2P side 16:9 @95",     3u,  split::kLayoutSide,    1920, 1080,  95.f, 62.5f, 63.6f, .68f},
+                {"2P stacked 16:9 @95",  3u,  split::kLayoutStacked, 1920, 1080,  95.f, 50.0f, 64.0f, .48f},
+                {"2P stacked 21:9 @95",  3u,  split::kLayoutStacked, 2560, 1080,  95.f, 38.0f, 64.0f, .48f},
+                {"4P quad 16:9 @95",    15u,  split::kLayoutAuto,    1920, 1080,  95.f, 62.5f, 63.6f, .48f},
+                {"2P stacked 16:9 @120", 3u,  split::kLayoutStacked, 1920, 1080, 120.f, 50.0f, 90.0f, .48f},
+                {"2P stacked 21:9 @120", 3u,  split::kLayoutStacked, 2560, 1080, 120.f, 38.0f, 90.0f, .48f},
+            }}){
+                fov.store(c.fov_set);
+                split::g_layout_mode.store(c.mode);
+                auto split_src=source;
+                split_src.split_mask=c.mask;
+                split_src.split_owner=__builtin_ctz(c.mask);
+                const float game_w=384.f*float(c.w)/float(c.h);
+                split::Pane panes[4];
+                const int n=split::layout(split_src,c.w,c.h,game_w,panes);
+                CHECK(n==__builtin_popcount(c.mask),"layout count for %s",c.name);
+                for(int i=0;i<n;++i){
+                    FirstPersonCamera eye;
+                    CHECK(eye.update(split_src,panes[i].player,0,0,0,split_src.split_cam[panes[i].player]),"eye for %s pane %d",c.name,i);
+                    auto f=split_src;
+                    eye.project_pane(ram,f,panes[i],c.w,c.h,game_w,false);
+                    const float pw=game_w*float(panes[i].w)/float(c.w),ph=384.f*float(panes[i].h)/float(c.h);
+                    const float hfov=fov_deg(pw,f.view.xscale),vfov=fov_deg(ph,f.view.yscale);
+                    CHECK(hfov<=120.5f,"%s pane %d HFOV %.2f exceeded 120 deg cap",c.name,i,hfov);
+                    CHECK(vfov>=c.min_vfov && vfov<=c.max_vfov,"%s pane %d VFOV %.2f outside [%.1f, %.1f]",c.name,i,vfov,c.min_vfov,c.max_vfov);
+                    CHECK(f.first_person_zoom>=c.min_vm_zoom,"%s pane %d viewmodel zoom %.3f shrunk below %.3f",c.name,i,f.first_person_zoom,c.min_vm_zoom);
+                }
+            }
+            fov.store(95.f);
+            split::g_layout_mode.store(split::kLayoutAuto);
+        }
+        // First-person frustum culling (select_draw_distance with eye_fov_deg): uses FP FOV and 0.035 near plane
+        // directly instead of overhead v.xscale, keeping off-axis turn targets while culling objects far behind.
+        {
+            const uint32_t objdef=0x80290000u;
+            auto put_f32=[&](uint32_t addr,float val){std::memcpy(bytes.data()+(addr&0x7fffff),&val,4);};
+            put_f32(objdef+0x00,0.f);     // no draw-distance limit
+            put_f32(objdef+0x04,1.f);     // bounding radius 1
+            word(objdef+0x08,1u);         // 1 LOD
+            put_f32(objdef+0x0C,0.f);
+            word(objdef+0x10,0u);
+            SceneFrame cull_frame;
+            cull_frame.view.xscale=cull_frame.view.yscale=900.f; // narrow overhead camera must not narrow FP frustum
+            cull_frame.view.xcenter=256.f; cull_frame.view.ycenter=192.f;
+            cull_frame.view.clip_xmin=0; cull_frame.view.clip_xmax=512; cull_frame.view.clip_ymin=0; cull_frame.view.clip_ymax=384;
+            cull_frame.view.near_z=4.0f;  // large overhead near plane must not cull close FP geometry
+            cull_frame.view.tan_h=256.f/900.f; cull_frame.view.tan_v=192.f/900.f;
+            auto add_obj=[&](uint32_t node,float x,float y,float z){
+                auto& o=cull_frame.objects.emplace_back();
+                o.node=node; o.objdef=objdef; o.vis=0; // culled by arcade overhead camera
+                o.world=o.model_view=o.mv_raw=cam_at(x,y,z);
+            };
+            add_obj(1u,  0.f,  0.f,  0.2f);  // very close in front of FP near plane (inside 32u sphere & past 0.035 near_z)
+            add_obj(2u, 60.f,  0.f, 40.f);   // ~56 deg off-axis at 72u: inside 95 deg + turn margin, outside narrow overhead
+            add_obj(3u,  0.f,  0.f, -60.f);  // far behind the eye: must be culled
+            const Mat34 eye_id=still;
+            const uint32_t kept=select_draw_distance(ram,cull_frame,16.f/9.f,1.15f,true,kDrawExtended,&eye_id,95.f);
+            auto has_node=[&](uint32_t id){
+                return std::any_of(cull_frame.objects.begin(),cull_frame.objects.end(),[&](const SceneObject& o){return o.node==id;});
+            };
+            CHECK(kept==2u && has_node(1u) && has_node(2u) && !has_node(3u),"FP frustum cull kept=%u",kept);
+            // Wide FOV on 21:9 where half_h + turn_margin >= 90 deg must not wrap tangent negative.
+            cull_frame.objects.clear();
+            add_obj(10u, 80.f, 0.f, 10.f);   // 83 deg off-axis in front hemisphere
+            add_obj(11u,  0.f, 0.f, 80.f);   // straight ahead
+            add_obj(12u,  0.f, 0.f, -80.f);  // far behind
+            const uint32_t kept_wide=select_draw_distance(ram,cull_frame,2560.f/1080.f,1.15f,true,kDrawMax,&eye_id,120.f);
+            CHECK(kept_wide==2u && has_node(10u) && has_node(11u) && !has_node(12u),"21:9 120 deg FP frustum cull kept=%u",kept_wide);
+        }
     }
     {
         Sim s;

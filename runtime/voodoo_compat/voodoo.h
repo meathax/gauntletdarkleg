@@ -11,4 +11,5 @@ public:
 };
 }
 #include "voodoo_regs.h"
-#include "voodoo_render.h"
+#include "arcade_outfits.h"
+#include "voodoo_render_portable.h"

@@ -20,6 +20,9 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#if defined(__SSE__) || defined(_M_X64) || defined(_M_AMD64)
+#include <xmmintrin.h>
+#endif
 
 namespace gdl {
 
@@ -53,7 +56,9 @@ public:
         return name && preferred == name;
     }
     // The format streams must convert to (float, the device's channels and rate); false before a device is open.
+    // Acquires open_m_ before m_ so a concurrent device switch cannot expose the transient dev_ == 0 window.
     bool mix_spec(SDL_AudioSpec &out) const {
+        std::lock_guard<std::mutex> og(open_m_);
         std::lock_guard<std::mutex> lk(m_);
         if (!dev_.load() || mix_.freq <= 0) return false;
         out = mix_;
@@ -61,6 +66,7 @@ public:
     }
     // The device's native sample format (S16, F32, ...), channels and rate.
     bool native_spec(SDL_AudioSpec &out) const {
+        std::lock_guard<std::mutex> og(open_m_);
         std::lock_guard<std::mutex> lk(m_);
         if (!dev_.load() || native_.freq <= 0) return false;
         out = native_;
@@ -164,6 +170,13 @@ private:
     };
 
     static void SDLCALL postmix(void *userdata, const SDL_AudioSpec *spec, float *buffer, int buflen) {
+#if defined(__SSE__) || defined(_M_X64) || defined(_M_AMD64)
+        struct ScopedFtzDaz {
+            unsigned int saved = _mm_getcsr();
+            ScopedFtzDaz() { _mm_setcsr(saved | 0x8040u); }
+            ~ScopedFtzDaz() { _mm_setcsr(saved); }
+        } ftz_daz_guard;
+#endif
         auto &b = *static_cast<MasterBus *>(userdata);
         const int channels = spec->channels > 0 ? spec->channels : 2;
         const size_t samples = size_t(buflen > 0 ? buflen : 0) / sizeof(float);
@@ -248,7 +261,7 @@ private:
     }
 
     mutable std::mutex m_;      // sources, formats, limiter (held by the audio thread for one block)
-    std::mutex open_m_;         // device open/close (never held together with m_ while waiting on the device thread)
+    mutable std::mutex open_m_;         // device open/close (never held together with m_ while waiting on the device thread)
     std::atomic<SDL_AudioDeviceID> dev_{0};
     SDL_AudioDeviceID wanted_ = 0;
     SDL_AudioSpec native_{}, mix_{};

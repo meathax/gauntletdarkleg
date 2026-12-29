@@ -165,7 +165,7 @@ struct Model {
     // What skinning reads of a vertex, packed: the full record is 76 bytes.
     struct SkinVertex {
         Vec p;float blend;
-        Vec n;uint8_t bone,second,kind,guides;   // kind: 0 one bone, 1 blended, 2 needs the special cases in animate()
+        Vec n;uint8_t bone,secondOrRun,kind,guides;   // kind: 0 one bone, 1 blended, 2 needs the special cases in animate()
     };
     static_assert(sizeof(SkinVertex)==32);
     std::vector<SkinVertex> skin;
@@ -181,6 +181,15 @@ struct Model {
                (v.blend&&v.blend<65535&&kneeSide[v.bone])||
                (dwarf&&v.metal==1&&v.weight[0]>0&&anchors[v.guide[0]].kind==3)||
                (sash&&v.bone==torso&&v.weight[0]>0&&anchors[v.guide[0]].kind==1))s.kind=2;
+        }
+        // Rigid vertices need no second bone. Reuse its byte for the number
+        // of consecutive vertices that can share one transform, capped at 255.
+        unsigned run=0;
+        for(size_t i=skin.size();i--;){
+            auto& s=skin[i];
+            if(s.kind||s.guides){run=0;continue;}
+            if(run&&skin[i+1].bone!=s.bone)run=0;
+            s.secondOrRun=uint8_t(std::min(255u,++run));
         }
     }
     std::vector<AirGuide> air;
@@ -3628,7 +3637,7 @@ struct State {
             const auto& first=bones[s.bone];
             at=first.transform(s.p);facing=first.rotate(s.n);
             if(s.kind){
-                const auto& other=bones[s.second];
+                const auto& other=bones[s.secondOrRun];
                 const F4 w=splat(s.blend);
                 at=at+(other.transform(s.p)-at)*w;
                 facing=facing+(other.rotate(s.n)-facing)*w;
@@ -3684,7 +3693,19 @@ struct State {
         for_vertex_blocks(workers,m.vertices.size(),[&](size_t j,size_t end){
             F4 at[4],facing[4];
             while(j<end){
-                if(j+4<=end&&m.skin[j].kind<2&&m.skin[j+1].kind<2&&m.skin[j+2].kind<2&&m.skin[j+3].kind<2){
+                const auto& v=m.skin[j];
+                if(!v.kind&&!v.guides&&v.secondOrRun>=4&&j+4<=end){
+                    const auto& bone=bones[v.bone];
+                    const size_t stop=std::min(end,j+v.secondOrRun);
+                    for(;j+4<=stop;j+=4){
+                        for(int k=0;k<4;++k){
+                            const auto& point=m.skin[j+k];
+                            positions[j+k]=narrow(bone.transform(point.p));
+                            facing[k]=bone.rotate(point.n);
+                        }
+                        store_units(facing[0],facing[1],facing[2],facing[3],&normals[j]);
+                    }
+                }else if(j+4<=end&&m.skin[j].kind<2&&m.skin[j+1].kind<2&&m.skin[j+2].kind<2&&m.skin[j+3].kind<2){
                     for(int k=0;k<4;++k){skin(j+k,at[k],facing[k]);positions[j+k]=narrow(at[k]);}
                     store_units(facing[0],facing[1],facing[2],facing[3],&normals[j]);
                     j+=4;

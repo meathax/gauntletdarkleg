@@ -58,8 +58,11 @@ bool within(const fs::path& child, const fs::path& directory) {
     return true;
 }
 
-fs::path resolve_pack_file(const fs::path& root, const fs::path& relative) {
-    if (relative.empty() || relative.is_absolute() ||
+fs::path resolve_pack_file(const fs::path& root, const std::string& path_text) {
+    if (path_text.empty() || path_text.find('\\') != std::string::npos)
+        throw invalid("contains an invalid path");
+    const fs::path relative = fs::u8path(path_text);
+    if (relative.empty() || relative.is_absolute() || relative.has_root_name() || relative.has_root_directory() ||
         relative.generic_string().find('\\') != std::string::npos)
         throw invalid("contains an invalid path");
     auto current = root;
@@ -122,7 +125,7 @@ bool DataPack::load(const fs::path& manifest_or_directory, std::string& error) {
         manifest = fs::weakly_canonical(manifest, ec);
         if (ec || !within(manifest, root)) throw invalid("manifest escapes its directory");
 
-        std::ifstream input(manifest);
+        std::ifstream input(manifest, std::ios::binary);
         if (!input) throw invalid("manifest cannot be opened");
         std::string line;
         const bool have_header = bool(std::getline(input, line));
@@ -171,7 +174,7 @@ bool DataPack::load(const fs::path& manifest_or_directory, std::string& error) {
                 if (!texture.width || !texture.height || !texture.mip_count)
                     throw invalid("texture dimensions and mip count must be nonzero");
                 if (!valid_sha256(hash)) throw invalid("has an invalid SHA-256");
-                texture.path = resolve_pack_file(root, fs::u8path(path_text));
+                texture.path = resolve_pack_file(root, path_text);
                 if (!paths.insert(texture.path).second) throw invalid("uses the same file twice");
                 texture.pixels = read_verified_file(texture.path, parse_decimal(bytes_text, UINT64_MAX, "entry byte length"), hash);
             } else {
@@ -184,11 +187,12 @@ bool DataPack::load(const fs::path& manifest_or_directory, std::string& error) {
                 if (!valid_sha256(hash)) throw invalid("has an invalid SHA-256");
                 auto& data = candidate.data_.at(key);
                 data.key = key;
-                data.path = resolve_pack_file(root, fs::u8path(path_text));
+                data.path = resolve_pack_file(root, path_text);
                 if (!paths.insert(data.path).second) throw invalid("uses the same file twice");
                 data.bytes = read_verified_file(data.path, parse_decimal(bytes_text, UINT64_MAX, "entry byte length"), hash);
             }
         }
+        if (input.bad()) throw invalid("manifest read failed");
         if (candidate.textures_.empty() && candidate.data_.empty())
             throw invalid("contains no entries");
         if (candidate.name_.empty()) candidate.name_ = manifest.parent_path().filename().u8string();

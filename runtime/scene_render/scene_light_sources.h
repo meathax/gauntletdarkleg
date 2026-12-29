@@ -491,7 +491,7 @@ public:
         if (job_.valid()) job_.wait();
         job_ = {};
         cells_.clear(); cell_at_.clear(); solid_.clear(); solid_list_.clear(); seen_.clear(); emitters_.clear(); runs_.clear();
-        tex_flags_.clear(); tex_names_.clear(); lights_.clear(); dirty_ = false; scan_behind_ = false; level_read_ = false; scanned_ = 0; texels_ = 0; scan_ms_ = 0; built_at_ = 0;
+        tex_flags_.clear(); tex_names_.clear(); tex_retry_.clear(); lights_.clear(); dirty_ = false; scan_behind_ = false; level_read_ = false; scanned_ = 0; texels_ = 0; scan_ms_ = 0; built_at_ = 0;
         for (Hero& h : heroes_) h = Hero{};
         stats_ = BuildStats{};
         epoch_ = 0; builds_ = 0;
@@ -499,6 +499,7 @@ public:
     // a mesh the geometry cache freed without a flush (the renderer's forget_mesh): runs_ is keyed by its address, which
     // another mesh may get next
     void forget_mesh(const gdl::scene::Mesh* mesh) { runs_.erase(mesh); }
+    void forget_model(uint32_t model) { tex_flags_.erase(model); tex_names_.erase(model); tex_retry_.erase(model); }   // its slot has another model now
 
     // The light maps of the level as a map of how light every place is (scene_prop_light.h: the props standing there). Called at the
     // start of a frame, with or without ray tracing: reads what is new under the budget of the inventory above, which then finds
@@ -631,6 +632,7 @@ public:
                 auto [it, added] = emitters_.try_emplace(e.key);
                 Emitter& m = it->second;
                 if (added) { std::copy_n(e.world, 3, m.pos); m.torch = e.torch; m.lamp = e.lamp; dirty_ = dirty_ || baked_; continue; }
+                if (e.torch && !m.torch) { m.torch = e.torch; dirty_ = dirty_ || baked_; }       // its names became readable after it was first seen
                 float d2 = 0;
                 for (int a = 0; a < 3; ++a) { const float d = e.world[a] - m.pos[a]; d2 += d * d; }
                 if (d2 > 9.0f && !m.moved) { m.moved = 1; dirty_ = dirty_ || baked_; }   // carried or flying: not a source of the level
@@ -754,6 +756,7 @@ private:
     std::unordered_map<const gdl::scene::Mesh*, std::vector<Run>> runs_;
     std::unordered_map<uint32_t, std::vector<uint8_t>> tex_flags_;
     std::unordered_map<uint32_t, std::vector<std::string>> tex_names_;    // dump only
+    std::unordered_map<uint32_t, uint64_t> tex_retry_;                    // model -> frame its names were last found unreadable
     std::vector<FrameEmitter> frame_emitters_;
     std::vector<Live> lights_;
     std::future<light_sources_detail::BuildResult> job_;
@@ -790,9 +793,12 @@ private:
     }
     uint8_t torch_flag(const gdl::scene::GuestRam& ram, gdl::scene::TextureSource* tsrc, uint32_t tid) {
         if (!tsrc || tid == gdl::scene::kNoTexture) return 0;
-        auto [it, added] = tex_flags_.try_emplace(tid >> 16);
-        if (added) {
+        auto it = tex_flags_.find(tid >> 16);
+        if (it == tex_flags_.end()) {
+            if (const auto r = tex_retry_.find(tid >> 16); r != tex_retry_.end() && frame_ - r->second < 30) return 0;
             const auto names = tsrc->texture_names(ram, tid >> 16);
+            if (names.empty()) { tex_retry_[tid >> 16] = frame_; return 0; }      // not readable yet: not kept, asked again
+            it = tex_flags_.try_emplace(tid >> 16).first;
             for (const auto& name : names) it->second.push_back(light_sources_detail::torch_class(name));
             if (!dump_.empty()) tex_names_[tid >> 16] = names;
         }

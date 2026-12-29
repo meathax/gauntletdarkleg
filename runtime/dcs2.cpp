@@ -231,21 +231,24 @@ void Dcs2::drop_shadows(const char* reason){
         if(pcm_)pcm_(block.samples.data(),block.samples.size()/2,block.numerator,block.denominator);
     }
 }
+// A shadow can start here: the host is between commands and no board transfer is under way.
+bool Dcs2::stem_clone_point()const noexcept{
+    return !reset_asserted_&&input_empty_&&!transfer_.state&&!stem_tracker_.mid_command();
+}
 void Dcs2::apply_roles(){
+    const bool late=cycles_>boot_clone_limit;
+    if(late&&!pending_roles_.empty()&&error_.empty()&&!stem_clone_point())return;   // still pending: the next call asks again
     roles_pending_=false;
     if(!shadows_.empty()||!shadow_workers_.empty()||journaling_)drop_shadows(nullptr);
     if(pending_roles_.empty()||!error_.empty())return;
-    // A shadow is cloned from the board's state, and a clone taken after the board has been running does not stay in step
-    // with it (measured: its program counter is elsewhere within the first call; cause not found). A clone at power-on
-    // does, so shadows can only be started at boot: ask for them before the game runs, or restart to enable them.
-    if(cycles_>boot_clone_limit){
-        std::fprintf(stderr,"DCS stems: not started, the sound board is already running (restart the game to enable the music and voice stems)\n");
-        return;
-    }
+    // A shadow is cloned from the board's state, at power-on or at any later time (after a fast boot or a checkpoint).
     try{
         settle();
-        std::vector<uint8_t> image;
-        {StateArchive out(image);state(out);}
+        std::vector<uint8_t> saved;
+        {StateArchive out(saved);state(out);}
+        // const: an archive made from a mutable vector is a writer. It once overwrote the image with the new shadow's
+        // power-on state here, which only a clone taken at power-on survived.
+        const std::vector<uint8_t>& image=saved;
         std::vector<uint16_t> fifo_words;bool fifo_full=false;uint32_t force_empty=0;
         if(fifo_snapshot_)fifo_snapshot_(fifo_words,fifo_full,force_empty);
         for(const StemRole role:pending_roles_){
@@ -258,6 +261,20 @@ void Dcs2::apply_roles(){
             }
             shadow->is_shadow_=true;
             shadow->stem_filter_=std::make_unique<DcsStemFilter>(role);
+            if(late){
+                shadow->stem_filter_->adopt(stem_tracker_);
+                // Sounds that already play at full volume and belong to another part: down to the mute level.
+                if(transfer_.dcs_state){
+                    if(const unsigned mask=shadow->stem_filter_->unwanted_voices()){   // voice volume
+                        shadow->pending_words_.push_back(0x55AB);
+                        shadow->pending_words_.push_back(uint16_t((mask<<8)|(kMuteVolume>>8)));
+                    }
+                    if(role==StemRole::Voice||role==StemRole::Rest){                    // music stream volume
+                        shadow->pending_words_.push_back(0x55B3);
+                        shadow->pending_words_.push_back(kMuteVolume>>8);
+                    }
+                }
+            }
             shadow->run_ahead_=run_ahead_;
             Dcs2* raw=shadow.get();
             const bool silent_in_monitor=role==StemRole::Music||role==StemRole::Voice;
@@ -474,7 +491,9 @@ bool Dcs2::reset_line(bool asserted){
     return mirrored(JReset,asserted,0,[&]{return reset_line_impl(asserted);});
 }
 bool Dcs2::reset_line_impl(bool asserted){
-    host_filter_.reset();if(stem_filter_)stem_filter_->reset();
+    // The game repeats the release all the time, even between the words of a command. It does nothing to the board, so the
+    // host and stem followers must keep their framing and voice owners too.
+    if(asserted||reset_asserted_){host_filter_.reset();stem_tracker_.reset();if(stem_filter_)stem_filter_->reset();}
     if(!error_.empty())return false;
     try{
         // dcs.cpp reset_w resets the board on every low drive, including a
@@ -503,7 +522,7 @@ bool Dcs2::data_read_impl(uint16_t& value){
         const uint16_t observed=output_;
         ++stats_.host_data_reads;if(empty)++stats_.host_empty_reads;
         set_output_full(false);
-        if(!empty&&stem_filter_)stem_filter_->reply(observed);
+        if(!empty){if(stem_filter_)stem_filter_->reply(observed);else stem_tracker_.reply(observed);}
         if(!empty&&journaling_&&!is_shadow_)journal_.push_back({JDataRead,0,cycles_});
         if(empty){
             if(!host_wait_)throw std::runtime_error("empty mailbox read requires the reference's 4444 main-CPU wait cycles");
@@ -540,6 +559,7 @@ bool Dcs2::data_write_impl(uint16_t value){
         if(stem_filter_){dcs_stem_clock.store(cycles_,std::memory_order_relaxed);value=stem_filter_->feed(value,!transfer_.state&&transfer_.dcs_state!=0);}
         else {
             value=host_filter_.feed(value,!transfer_.state&&dcs_suppression.armed.load(std::memory_order_relaxed),dcs_suppression);
+            stem_tracker_.feed(value,!transfer_.state&&transfer_.dcs_state!=0);
             if(journaling_)journal_.push_back({JDataWrite,value,cycles_});   // what the board is actually given
         }
         if(preprocess(value)){++stats_.host_data_writes_hle;return true;}

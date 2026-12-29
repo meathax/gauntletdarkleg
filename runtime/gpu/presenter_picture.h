@@ -26,6 +26,8 @@ struct ShownScene {
     bool player_view=false;
 };
 inline std::atomic<ShownScene> shown_scene{};
+// The arcade fallback can still be stretched while the scene renderer warms up.
+inline std::atomic<bool> fitted_hud{false};
 // While the title camera waits above a level, split panes can see the backs
 // of foreground walls. The scene source clears this when the descent starts.
 inline std::atomic<bool> split_intro_held{false};

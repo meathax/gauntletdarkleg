@@ -44,7 +44,8 @@ inline AnisotropicFootprint anisotropic_footprint(double dsdx, double dsdy,
     // eigenvalue. Leave a rounding margin at the one-texel boundary.
     if (a + c < 0.999999999999) return result;
     const double b = dsdx * dtdx + dsdy * dtdy;
-    const double major_squared = 0.5 * (a + c + std::hypot(a - c, 2 * b));
+    // Plain square roots: std::hypot's extra range is useless here (the results are checked) and cost ~15 % of the pixels.
+    const double major_squared = 0.5 * (a + c + std::sqrt((a - c) * (a - c) + 4 * b * b));
     if (!std::isfinite(major_squared) || major_squared <= 1) return result;
     result.major = std::sqrt(major_squared);
     const double determinant = dsdx * dtdy - dsdy * dtdx;
@@ -66,7 +67,7 @@ inline AnisotropicFootprint anisotropic_footprint(double dsdx, double dsdy,
         } else {
             result.axis_s = b; result.axis_t = yt;
         }
-        const double length = std::hypot(result.axis_s, result.axis_t);
+        const double length = std::sqrt(result.axis_s * result.axis_s + result.axis_t * result.axis_t);
         if (!std::isfinite(length) || length == 0) return {};
         result.axis_s /= length; result.axis_t /= length;
     }

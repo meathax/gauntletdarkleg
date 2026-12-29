@@ -1,4 +1,5 @@
 #include "game_data.h"
+#include "../move_file_retry.h"
 #include "../user_data_path.h"
 #include "chd_image.h"
 #include "hashes.h"
@@ -17,6 +18,11 @@
 #include <sstream>
 #include <stdexcept>
 #include <vector>
+#ifndef _WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 // miniz (compiled into gdl_chdr through libchdr's unity build): raw-deflate inflate for ZIP members.
 extern "C" size_t tinfl_decompress_mem_to_mem(void *out,size_t out_len,const void *in,size_t in_len,int flags);
@@ -56,13 +62,46 @@ struct Writer {
     void write(const void *data,size_t n){out.write(static_cast<const char*>(data),std::streamsize(n));if(!out)throw std::runtime_error("cannot write "+u8(path)+" (is the disk full?)");}
     void close(){out.close();if(!out)throw std::runtime_error("cannot write "+u8(path)+" (is the disk full?)");}
 };
+void flush_file(const fs::path &p){
+#ifdef _WIN32
+    HANDLE h=INVALID_HANDLE_VALUE;
+    for(int attempt=0;attempt<20;++attempt){
+        h=CreateFileW(p.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(h!=INVALID_HANDLE_VALUE)break;
+        const DWORD err=GetLastError();
+        if(err!=ERROR_ACCESS_DENIED&&err!=ERROR_SHARING_VIOLATION&&err!=ERROR_LOCK_VIOLATION)break;
+        Sleep(25);
+    }
+    if(h==INVALID_HANDLE_VALUE)
+        throw std::runtime_error("cannot flush "+u8(p)+": "+std::error_code(int(GetLastError()),std::system_category()).message());
+    const bool ok=FlushFileBuffers(h)!=0;
+    const DWORD ferr=ok?ERROR_SUCCESS:GetLastError();
+    CloseHandle(h);
+    if(!ok)throw std::runtime_error("cannot flush "+u8(p)+": "+std::error_code(int(ferr),std::system_category()).message());
+#else
+    int fd=-1;
+    do{fd=::open(p.c_str(),O_RDONLY|O_CLOEXEC);}while(fd<0&&errno==EINTR);
+    if(fd<0)throw std::runtime_error("cannot flush "+u8(p)+": "+std::error_code(errno,std::generic_category()).message());
+    int r=0;
+    do{r=::fsync(fd);}while(r!=0&&errno==EINTR);
+    const int ferr=r==0?0:errno;
+    ::close(fd);
+    if(r!=0)throw std::runtime_error("cannot flush "+u8(p)+": "+std::error_code(ferr,std::generic_category()).message());
+#endif
+}
 void write_atomically(const fs::path &target,const std::string &bytes){
     auto tmp=target;tmp+=".tmp";
     std::error_code ec;
-    try{Writer w(tmp);w.write(bytes.data(),bytes.size());w.close();}
+    try{Writer w(tmp);w.write(bytes.data(),bytes.size());w.close();flush_file(tmp);}
     catch(...){fs::remove(tmp,ec);throw;}   // a full disk leaves no half-written temporary behind
+#ifdef _WIN32
+    if(!gdl::move_file_retrying(tmp.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)){
+        fs::remove(tmp,ec);throw std::runtime_error("cannot replace "+u8(target));
+    }
+#else
     fs::rename(tmp,target,ec);
     if(ec){fs::remove(tmp,ec);throw std::runtime_error("cannot replace "+u8(target));}
+#endif
 }
 std::string now_text(){
     const std::time_t t=std::time(nullptr);std::tm local{};
@@ -118,29 +157,28 @@ std::map<std::string,std::string> read_ini(const fs::path &p){
     while(std::getline(in,line)){if(!line.empty()&&line.back()=='\r')line.pop_back();if(line.empty()||line[0]=='#')continue;const auto eq=line.find('=');if(eq!=std::string::npos)v[line.substr(0,eq)]=line.substr(eq+1);}
     return v;
 }
-// Decompresses the whole CHD into `w` and returns the SHA-1 of the raw data. Hunks are decoded in batches by
-// several threads, each with its own libchdr handle (a handle is not thread-safe); the SHA-1 and the file
-// writes consume the batches strictly in order on two further threads. Same bytes, same order, same checks as
-// one sequential loop; the first-boot import was bound by single-threaded LZMA/FLAC decoding (about 35 s).
-std::string decompress_chd(const fs::path &disk,const ChdInfo &info,Writer &w,Progress &progress){
-    const uint64_t logical=info.logical_bytes;const uint32_t hb=info.hunk_bytes;
-    if(!hb||hb>(64u<<20))throw std::runtime_error("the CHD has an unusable hunk size ("+std::to_string(hb)+" bytes)");   // the ring below is sized from it
-    const uint64_t needed=std::min<uint64_t>(info.total_hunks,(logical+hb-1)/hb);
-    const uint32_t per_batch=std::max<uint32_t>(1,(4u<<20)/hb);
-    const uint64_t batches=(needed+per_batch-1)/per_batch;
+unsigned import_threads(unsigned most){
     unsigned workers=std::max(1u,std::thread::hardware_concurrency());
-    workers=std::min(workers>2?workers-2:1u,12u);
+    workers=std::min(workers>2?workers-2:1u,most);
     if(const char *v=std::getenv("GDL_IMPORT_THREADS"))if(const int n=std::atoi(v);n>0)workers=unsigned(std::min(n,64));
+    return workers;
+}
+// Runs `logical` bytes through `w` (nullptr: hash only) and returns the SHA-1 of the data. The batches are produced by
+// `workers` threads, each with its own source made by `open()` and called as source(offset,out,bytes); the SHA-1 and the
+// file writes consume them strictly in order on two further threads. Same bytes, same order, same checks as one
+// sequential loop, which was bound by the sum of reading (or LZMA/FLAC decoding), hashing and writing.
+template<class Open> std::string ring_import(uint64_t logical,size_t batch_bytes,unsigned workers,Open open,Writer *w,Progress &progress){
+    const uint64_t batches=(logical+batch_bytes-1)/batch_bytes;
     const size_t slots=size_t(workers)*2+2;
     struct Slot {std::vector<uint8_t> data;size_t bytes=0;uint64_t batch=UINT64_MAX;};
     std::vector<Slot> ring(slots);
-    for(auto &s:ring)s.data.resize(size_t(per_batch)*hb);
+    for(auto &s:ring)s.data.resize(batch_bytes);
     std::mutex m;std::condition_variable cv;
-    uint64_t next=0,hashed=0,written=0;bool abort=false;std::string error;
+    uint64_t next=0,hashed=0,written=w?0:UINT64_MAX;bool abort=false;std::string error;
     auto fail=[&](const std::string &e){std::lock_guard l(m);if(!abort){abort=true;error=e;}cv.notify_all();};
     auto worker=[&]{
         try{
-            ChdImage chd(disk);
+            auto source=open();
             for(;;){
                 uint64_t b;
                 {
@@ -148,16 +186,13 @@ std::string decompress_chd(const fs::path &disk,const ChdInfo &info,Writer &w,Pr
                     if(abort||next>=batches)return;
                     b=next++;
                     // The slot is free once both consumers are past the batch it held.
-                    cv.wait(l,[&]{return abort||std::min(hashed,written)+slots>b;});
+                    cv.wait(l,[&]{return abort||b-std::min({hashed,written,b})<slots;});
                     if(abort)return;
                 }
+                if(progress.cancel.load(std::memory_order_relaxed)){fail("cancelled");return;}
                 Slot &s=ring[b%slots];
-                const uint64_t first=b*per_batch,end=std::min<uint64_t>(needed,first+per_batch);
-                size_t bytes=0;
-                for(uint64_t i=first;i<end;++i){
-                    chd.read_hunk(uint32_t(i),s.data.data()+size_t(i-first)*hb);
-                    bytes+=size_t(std::min<uint64_t>(hb,logical-i*hb));
-                }
+                const uint64_t at=b*batch_bytes;const size_t bytes=size_t(std::min<uint64_t>(batch_bytes,logical-at));
+                source(at,s.data.data(),bytes);
                 {std::lock_guard l(m);s.bytes=bytes;s.batch=b;}
                 cv.notify_all();
             }
@@ -188,7 +223,7 @@ std::string decompress_chd(const fs::path &disk,const ChdInfo &info,Writer &w,Pr
     pool.reserve(workers+1);
     try{
         for(unsigned i=0;i<workers;++i)pool.emplace_back(worker);
-        pool.emplace_back([&]{consume(written,[&](Slot &s){w.write(s.data.data(),s.bytes);done+=s.bytes;progress.done=done;
+        if(w)pool.emplace_back([&]{consume(written,[&](Slot &s){w->write(s.data.data(),s.bytes);done+=s.bytes;progress.done=done;
                                                        if(progress.cancel.load())fail("cancelled");});});
     }catch(const std::exception &e){
         {std::lock_guard l(m);abort=true;}
@@ -196,12 +231,34 @@ std::string decompress_chd(const fs::path &disk,const ChdInfo &info,Writer &w,Pr
         for(auto &t:pool)t.join();
         throw std::runtime_error(std::string("cannot create an import worker: ")+e.what());
     }
-    consume(hashed,[&](Slot &s){sha.update(s.data.data(),s.bytes);});
+    consume(hashed,[&](Slot &s){sha.update(s.data.data(),s.bytes);if(!w){done+=s.bytes;progress.done=done;}});
     for(auto &t:pool)t.join();
     if(abort){if(progress.cancel.load())cancelled(progress);throw std::runtime_error(error);}
-    if(done!=logical)throw std::runtime_error("the CHD holds "+std::to_string(done)+" of "+std::to_string(logical)+" bytes");
+    if(done!=logical)throw std::runtime_error("the source holds "+std::to_string(done)+" of "+std::to_string(logical)+" bytes");
     progress.done=done;
     return sha.hex();
+}
+// Decompresses the whole CHD into `w` and returns the SHA-1 of the raw data. Each worker has its own libchdr handle
+// (a handle is not thread-safe).
+std::string decompress_chd(const fs::path &disk,const ChdInfo &info,Writer &w,Progress &progress){
+    const uint32_t hb=info.hunk_bytes;
+    if(!hb||hb>(64u<<20))throw std::runtime_error("the CHD has an unusable hunk size ("+std::to_string(hb)+" bytes)");   // the ring is sized from it
+    if(uint64_t(info.total_hunks)*hb<info.logical_bytes)throw std::runtime_error("the CHD holds "+std::to_string(uint64_t(info.total_hunks)*hb)+" of "+std::to_string(info.logical_bytes)+" bytes");
+    const uint32_t per_batch=std::max<uint32_t>(1,(4u<<20)/hb);
+    return ring_import(info.logical_bytes,size_t(per_batch)*hb,import_threads(24),[&]{
+        return [chd=std::make_unique<ChdImage>(disk),hb](uint64_t at,uint8_t *out,size_t bytes){
+            for(size_t i=0;i*hb<bytes;++i)chd->read_hunk(uint32_t(at/hb+i),out+i*hb);   // whole hunks: `out` holds a full batch
+        };
+    },&w,progress);
+}
+// The raw image, read by a few threads: hashed, and copied into `w` when it is given.
+std::string hash_raw(const fs::path &disk,uint64_t size,Writer *w,Progress &progress){
+    return ring_import(size,4u<<20,import_threads(4),[&]{
+        return [r=std::make_unique<Reader>(disk),label=u8(disk)](uint64_t at,uint8_t *out,size_t bytes){
+            r->in.seekg(std::streamoff(at));
+            if(!r->in||r->read(out,bytes)!=bytes)throw std::runtime_error("Cannot read all of "+label+".");
+        };
+    },w,progress);
 }
 // The game program from a raw image, checked like the boot ROM finds it.
 std::vector<uint8_t> extract_executable(const fs::path &image){
@@ -253,6 +310,7 @@ void verify_rom_set(const fs::path &rom_zip){
     std::error_code ec;
     if(!fs::is_regular_file(rom_zip,ec))throw std::runtime_error("The ROM set was not found:\n"+u8(rom_zip)+where);
     const uint64_t size=fs::file_size(rom_zip,ec);
+    if(ec)throw std::runtime_error("Cannot inspect the ROM set:\n"+u8(rom_zip));
     std::ifstream in(rom_zip,std::ios::binary);if(!in)throw std::runtime_error("Cannot open the ROM set:\n"+u8(rom_zip));
     const auto members=zip_directory(in,size,label);
     for(const auto &want:kRomFiles){
@@ -314,11 +372,18 @@ GameData import_game_data(const fs::path &destination,const fs::path &rom_zip,co
         // Moves a finished temporary image over gauntdl.img. When that file is open (the running game
         // reads it during a re-import from Options) and was itself verified, the identical old file stays.
         auto place=[&](const fs::path &partial){
-            std::error_code e;fs::rename(partial,image_target,e);
+            std::error_code e;
+#ifdef _WIN32
+            if(!gdl::move_file_retrying(partial.c_str(),image_target.c_str(),MOVEFILE_REPLACE_EXISTING))
+                e=std::error_code(int(GetLastError()),std::system_category());
+#else
+            fs::rename(partial,image_target,e);
+#endif
             if(e){
-                if(target_verified&&fs::file_size(image_target,e)==kDiskBytes&&
-                   std::to_string(mtime_ticks(image_target))==old_manifest.at("disk_mtime")){fs::remove(partial,e);return;}
-                fs::remove(partial,e);throw std::runtime_error("Cannot replace "+u8(image_target)+". Close other programs that use it and try again.");
+                std::error_code sz_ec;
+                if(target_verified&&fs::file_size(image_target,sz_ec)==kDiskBytes&&!sz_ec&&
+                   std::to_string(mtime_ticks(image_target))==old_manifest.at("disk_mtime")){fs::remove(partial,sz_ec);return;}
+                fs::remove(partial,sz_ec);throw std::runtime_error("Cannot replace "+u8(image_target)+". Close other programs that use it and try again.");
             }
         };
         auto need_space=[&](){
@@ -358,21 +423,20 @@ GameData import_game_data(const fs::path &destination,const fs::path &rom_zip,co
             const uint64_t size=fs::file_size(disk,ec);
             if(ec||size!=kDiskBytes)
                 throw std::runtime_error(u8(disk.filename())+" is neither a CHD nor the raw disk image ("+std::to_string(ec?0:size)+" bytes; the raw image is "+std::to_string(kDiskBytes)+" bytes)."+where);
-            const bool copy=options.copy_raw&&fs::absolute(disk)!=fs::absolute(image_target);
+            std::error_code eq_ec;
+            const bool same_disk=fs::equivalent(disk,image_target,eq_ec)&&!eq_ec;
+            const bool copy=options.copy_raw&&!same_disk&&fs::absolute(disk)!=fs::absolute(image_target);
             if(copy)need_space();
             const fs::path partial=folder/"gauntdl.img.partial";
             stage(copy?Stage::Copying:Stage::Hashing,size,u8(disk.filename()));
-            Sha1 sha;
+            std::string got;
             {
-                Reader r(disk);std::unique_ptr<Writer> w;if(copy)w=std::make_unique<Writer>(partial);
-                std::vector<uint8_t> buf(8u<<20);uint64_t done=0;
+                std::unique_ptr<Writer> w;if(copy)w=std::make_unique<Writer>(partial);
                 try{
-                    for(;;){cancelled(progress);const size_t n=r.read(buf.data(),buf.size());if(!n)break;sha.update(buf.data(),n);if(w)w->write(buf.data(),n);done+=n;progress.done=done;}
+                    got=hash_raw(disk,size,w.get(),progress);
                     if(w)w->close();
                 }catch(...){if(w){w->out.close();std::error_code e2;fs::remove(partial,e2);}throw;}
-                if(done!=size){if(copy)fs::remove(partial,ec);throw std::runtime_error("Cannot read all of "+u8(disk)+".");}
             }
-            const auto got=sha.hex();
             if(got!=kRawSha1){
                 if(copy)fs::remove(partial,ec);
                 throw std::runtime_error(u8(disk.filename())+" is a wrong or damaged disk image: SHA-1 "+got+", expected "+kRawSha1+
@@ -387,20 +451,25 @@ GameData import_game_data(const fs::path &destination,const fs::path &rom_zip,co
         stage(Stage::Writing,0,"game_data.ini");
         write_atomically(folder/"vmunix.elf",std::string(executable.begin(),executable.end()));
         const fs::path zip_target=folder/"gauntdl.zip";
-        if(fs::absolute(rom_zip)!=fs::absolute(zip_target)){
+        std::error_code zip_eq_ec;
+        const bool same_zip=fs::equivalent(rom_zip,zip_target,zip_eq_ec)&&!zip_eq_ec;
+        if(!same_zip&&fs::absolute(rom_zip)!=fs::absolute(zip_target)){
             std::ifstream in(rom_zip,std::ios::binary);std::ostringstream all;all<<in.rdbuf();
             // Streaming rdbuf() leaves in's state untouched on a read error: compare the byte count.
             auto bytes=all.str();std::error_code size_ec;const auto expected=fs::file_size(rom_zip,size_ec);
             if((!in&&!in.eof())||size_ec||bytes.size()!=expected)throw std::runtime_error("Cannot read "+u8(rom_zip));
             write_atomically(zip_target,bytes);
         }
+        std::error_code zip_sz_ec;
+        const uint64_t zip_bytes=fs::file_size(zip_target,zip_sz_ec);
+        if(zip_sz_ec)throw std::runtime_error("Cannot inspect "+u8(zip_target));
         GameData d;d.folder=folder;d.manifest=folder/"game_data.ini";d.disk_image=image;d.rom_zip=zip_target;d.executable=folder/"vmunix.elf";
         d.disk_source=source;d.imported_at=now_text();d.source_disk=u8(fs::absolute(disk));d.source_roms=u8(fs::absolute(rom_zip));
         std::ostringstream m;
         m<<"# Gauntlet Dark Legacy: game files imported from the player's own MAME set (written by the game; do not edit)\n"
          <<"format=1\nimported_at="<<d.imported_at<<"\ndisk_source="<<source<<"\ndisk_image="<<u8(image)<<"\ndisk_bytes="<<kDiskBytes
          <<"\ndisk_raw_sha1="<<kRawSha1<<"\ndisk_chd_sha1="<<kChdSha1<<"\ndisk_mtime="<<mtime_ticks(image)
-         <<"\nrom_zip="<<u8(zip_target)<<"\nrom_zip_bytes="<<fs::file_size(zip_target,ec)
+         <<"\nrom_zip="<<u8(zip_target)<<"\nrom_zip_bytes="<<zip_bytes
          <<"\nexecutable="<<u8(d.executable)<<"\nexecutable_sha256="<<kExecutableSha256
          <<"\nsource_disk="<<d.source_disk<<"\nsource_roms="<<d.source_roms<<"\n";
         write_atomically(d.manifest,m.str());

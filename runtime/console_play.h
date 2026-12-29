@@ -94,6 +94,7 @@ void set_party_state(const PartyState &state);
 int code_name_pending();
 void set_code_name_pending(int k);
 bool save_busy();                         // a request is waiting or a commit is running
+bool save_returning();                    // a commit trampoline is in flight at PlayerUpdate's entry
 uint64_t saves_completed();               // commits that returned, since start
 void set_gold_health(bool on,float gold_per_health);
 // Last purchase refused for want of gold: player (-1 none) and the price. Cleared by the call.

@@ -325,6 +325,7 @@ SDL_Texture* texture_for(DrawCache& c, const std::shared_ptr<Entry>& e) {
 }
 
 void draw(SDL_Renderer* renderer, float dx, float dy, float dw, float dh, int frame_w, int frame_h) {
+    if (!presenting.load(std::memory_order_relaxed)) return;
     DrawCache& c = cache();
     if (c.renderer != renderer) {   // a new renderer: the old one's textures went with it
         c.textures.clear();

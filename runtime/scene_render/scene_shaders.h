@@ -1160,8 +1160,12 @@ float derive_pbr_detail(VsOut i, float3 base, inout float3 n, inout float roughn
     const float2 slope = float2(hr - hl, hu - hd);
     float determinant = duv_dx.x * duv_dy.y - duv_dx.y * duv_dy.x;
     // Degenerate UVs have no usable tangent frame. Preserve the geometric normal.
-    float3 tangent = ddy(i.vp.xyz) * duv_dx.y - ddx(i.vp.xyz) * duv_dy.y;
-    float3 bitangent = ddx(i.vp.xyz) * duv_dy.x - ddy(i.vp.xyz) * duv_dx.x;
+    // Solve dP/du and dP/dv in the same orientation as authored normals.
+    // Positive luma slopes tilt away from rising height, including mirrored UVs.
+    float3 tangent = ddx(i.vp.xyz) * duv_dy.y - ddy(i.vp.xyz) * duv_dx.y;
+    float3 bitangent = ddy(i.vp.xyz) * duv_dx.x - ddx(i.vp.xyz) * duv_dy.x;
+    tangent -= n * dot(n, tangent);
+    bitangent -= n * dot(n, bitangent);
     float tangent_len2 = dot(tangent, tangent), bitangent_len2 = dot(bitangent, bitangent);
     bool has_frame = abs(determinant) > 1e-12 && tangent_len2 > 1e-12 && bitangent_len2 > 1e-12;
     if (has_frame) {

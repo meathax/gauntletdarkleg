@@ -14,10 +14,12 @@
 // "ELF" means: computed from the user's executable, not a constant.
 // "TESTED" notes refer to the 160 s replay experiments in docs/native_boot.md.
 #include "native_boot.h"
+#include "move_file_retry.h"
 #include "sha256_fast.h"
 #include "fsys.h"
 #include "hardware.h"
 #include <array>
+#include <atomic>
 #include <cfenv>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +28,19 @@
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace gdl {
 namespace {
@@ -339,15 +354,64 @@ void write_file_atomically(const std::string &path,const std::vector<uint8_t> &b
     const auto target=std::filesystem::path(std::u8string(path.begin(),path.end()));
     std::error_code ec;
     if(target.has_parent_path())std::filesystem::create_directories(target.parent_path(),ec);
-    auto temporary=target;temporary+=".tmp";
+    static std::atomic<uint64_t> tmp_seq{0};
+#ifdef _WIN32
+    const uint64_t pid=uint64_t(GetCurrentProcessId());
+#else
+    const uint64_t pid=uint64_t(getpid());
+#endif
+    auto temporary=target;
+    temporary+=".tmp."+std::to_string(pid)+"."+std::to_string(tmp_seq.fetch_add(1,std::memory_order_relaxed));
     {
         std::ofstream out(temporary,std::ios::binary|std::ios::trunc);
-        out.write(reinterpret_cast<const char*>(bytes.data()),std::streamsize(bytes.size()));
+        if(!bytes.empty())out.write(reinterpret_cast<const char*>(bytes.data()),std::streamsize(bytes.size()));
         out.flush();
-        if(!out){out.close();std::filesystem::remove(temporary,ec);throw std::runtime_error("cannot write "+path);}
+        out.close();
+        if(!out){std::filesystem::remove(temporary,ec);throw std::runtime_error("cannot write "+path);}
+    }
+#ifdef _WIN32
+    {
+        HANDLE h=INVALID_HANDLE_VALUE;
+        for(int attempt=0;attempt<20;++attempt){
+            h=CreateFileW(temporary.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+            if(h!=INVALID_HANDLE_VALUE)break;
+            const DWORD err=GetLastError();
+            if(err!=ERROR_ACCESS_DENIED&&err!=ERROR_SHARING_VIOLATION&&err!=ERROR_LOCK_VIOLATION)break;
+            Sleep(25);
+        }
+        if(h==INVALID_HANDLE_VALUE){
+            const DWORD err=GetLastError();
+            std::filesystem::remove(temporary,ec);
+            throw std::runtime_error("cannot flush "+path+": "+std::error_code(int(err),std::system_category()).message());
+        }
+        const bool flushed=FlushFileBuffers(h)!=0;
+        const DWORD ferr=flushed?ERROR_SUCCESS:GetLastError();
+        CloseHandle(h);
+        if(!flushed){std::filesystem::remove(temporary,ec);throw std::runtime_error("cannot flush "+path+": "+std::error_code(int(ferr),std::system_category()).message());}
+    }
+    if(!gdl::move_file_retrying(temporary.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)){
+        const DWORD err=GetLastError();
+        std::error_code ignored;std::filesystem::remove(temporary,ignored);
+        throw std::runtime_error("cannot replace "+path+": "+std::error_code(int(err),std::system_category()).message());
+    }
+#else
+    {
+        int fd=-1;
+        do{fd=::open(temporary.c_str(),O_RDONLY|O_CLOEXEC);}while(fd<0&&errno==EINTR);
+        if(fd<0){
+            const int oerr=errno;
+            std::filesystem::remove(temporary,ec);
+            throw std::runtime_error("cannot flush "+path+": "+std::error_code(oerr,std::generic_category()).message());
+        }
+        int r=0;
+        do{r=::fsync(fd);}while(r!=0&&errno==EINTR);
+        const int ferr=r==0?0:errno;
+        ::close(fd);
+        if(r!=0){std::filesystem::remove(temporary,ec);throw std::runtime_error("cannot flush "+path+": "+std::error_code(ferr,std::generic_category()).message());}
     }
     std::filesystem::rename(temporary,target,ec);
     if(ec){std::error_code ignored;std::filesystem::remove(temporary,ignored);throw std::runtime_error("cannot replace "+path+": "+ec.message());}
+#endif
 }
 
 std::string sha256_hex(const uint8_t *data,size_t size){return sha256_fast::hex(data,size);}

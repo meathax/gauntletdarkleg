@@ -275,24 +275,35 @@ public:
         { std::lock_guard<std::mutex> l(m_); dead_.push_back(s); }
         cv_.notify_one();
     }
+    void retire_engine(std::shared_ptr<SoundEngine> e) {   // keep retired SoundEngine alive until audio thread finishes mix()
+        if (!e) return;
+        { std::lock_guard<std::mutex> l(m_); dead_engines_.push_back(std::move(e)); }
+        cv_.notify_one();
+    }
 private:
     BedWorker() { std::thread([this] { run(); }).detach(); }
     void run() {
         std::vector<std::shared_ptr<BedStream>> work;
         gdl::perf::name_thread("sound_streams");
         std::vector<BedStream *> dead;
+        std::vector<std::shared_ptr<SoundEngine>> ready_drop;
         for (;;) {
             {
                 std::unique_lock<std::mutex> lk(m_);
-                if (list_.empty() && dead_.empty()) cv_.wait_for(lk, std::chrono::milliseconds(250));
-                else cv_.wait_for(lk, std::chrono::milliseconds(4));
+                if (list_.empty() && dead_.empty() && dead_engines_.empty()) cv_.wait_for(lk, std::chrono::milliseconds(250));
+                else cv_.wait_for(lk, std::chrono::milliseconds(25));
                 dead.swap(dead_);
+                for (auto it = dead_engines_.begin(); it != dead_engines_.end();) {
+                    if (it->use_count() <= 1) { ready_drop.push_back(std::move(*it)); it = dead_engines_.erase(it); }
+                    else ++it;
+                }
                 for (auto it = list_.begin(); it != list_.end();) {
                     if (auto sp = it->lock()) { work.push_back(std::move(sp)); ++it; } else it = list_.erase(it);
                 }
             }
             for (BedStream *d : dead) delete d;
             dead.clear();
+            ready_drop.clear();
             for (auto &sp : work) sp->top_up();
             work.clear();   // a stream whose last owner was this list is released here (deleter -> retire -> next lap)
         }
@@ -301,6 +312,7 @@ private:
     std::condition_variable cv_;
     std::vector<std::weak_ptr<BedStream>> list_;
     std::vector<BedStream *> dead_;
+    std::vector<std::shared_ptr<SoundEngine>> dead_engines_;
 };
 inline std::shared_ptr<BedStream> BedStream::create_async(const BedClip &c, size_t start) {
     std::shared_ptr<BedStream> s(new BedStream(c, start), [](BedStream *p) { BedWorker::get().retire(p); });
@@ -619,6 +631,7 @@ struct SoundEngine::Impl {
             if (ms < 1e-24) ms = 0.0;
             const double rms = std::sqrt(ms);
             env += double(rms > env ? att : rel) * (rms - env);
+            if (env < 1e-12) env = 0.0;
             if (env <= double(kKneeLowLin)) return 1.f;
             const float db = 6.020599913279624f * std::log2f(float(env));
             const float over = db - kThrDb;
@@ -793,7 +806,7 @@ struct SoundEngine::Impl {
             layers.push_back(int(i));
         }
         voices.clear();
-        voices.reserve(kMaxVoices + 64);  // room for fading stolen voices without reallocating inside mix()
+        voices.reserve(kMaxVoices + 65);  // room for fading stolen voices plus new push_back without reallocating inside mix()
         bed_clips = std::move(new_bed_clips);
         beds = std::move(new_beds);
         master = new_master;
@@ -1290,10 +1303,10 @@ struct SoundEngine::Impl {
         v.wait = size_t((start_delay + r.delay + (shape ? shape->delay : 0.f)) * mix_rate);
         const float vol = e.has_cue && e.volume > 0 ? std::min(1.f, float(e.volume) / 255.f) : 1.f;
         const bool blast = is_explosion_cue(r.name);
-        const float blast_boost = blast ? 1.8836f : 1.f;  // +5.5 dB louder, dramatic punch for barrel & combat explosions
+        const float blast_boost = blast ? 1.4125f : 1.f;  // +3.0 dB punch for barrel & combat explosions (clean headroom before limiter)
         v.gain = r.gain * vol * blast_boost * std::pow(10.f, (rand01() - .5f) * 2.f / 20.f) * (shape ? shape->gain : 1.f);  // +-1 dB
         v.dramatic_blast = blast;
-        if (r.death_voice) v.gain *= 2.f;  // +6 dB over the accompanying impact, before the bus limiter
+        if (r.death_voice) v.gain *= 1.585f;  // +4.0 dB over the accompanying impact, balanced with combat and bosses
         v.spatial = r.spatial;
         v.has_pos = e.has_pos;
         if (e.has_pos) std::copy(e.pos, e.pos + 3, v.src);
@@ -2561,7 +2574,13 @@ bool SoundEngine::load_pack(const std::string &path, std::string &error) {
     const uint32_t nbeds = r.get<uint32_t>();
     std::vector<Bed> beds(r.ok && nbeds <= 4096 ? nbeds : 0);
     if (nbeds > 4096) r.ok = false;
-    for (auto &b : beds) { if (!r.ok) break; b.realm = r.get<int32_t>(); b.gain = r.get<float>(); b.clips = r.ids(SIZE_MAX); }
+    for (auto &b : beds) {
+        if (!r.ok) break;
+        b.realm = r.get<int32_t>();
+        b.gain = r.get<float>();
+        if (!(b.gain >= 0.f && std::isfinite(b.gain))) { r.ok = false; break; }
+        b.clips = r.ids(SIZE_MAX);
+    }
     const uint32_t nbed_clips = r.get<uint32_t>();
     std::vector<BedClip> bed_clips(r.ok && nbed_clips <= 4096 ? nbed_clips : 0);
     if (nbed_clips > 4096) r.ok = false;
@@ -2870,8 +2889,8 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
         }
         const float ramp = float(1.0 / (2.5 * d.mix_rate));  // 2.5 s fade in and out
         const double step = double(kRate) / d.mix_rate;
-        // Wind-gust swell + gentle +2 dB presence lift on level beds; weather beds stay quiet & unboosted
-        const float bed_presence = 1.26f * (0.90f + 0.24f * d.gust_env);
+        // Wind-gust swell on level beds (0 dB base so beds sit cleanly under music & combat); weather beds stay unboosted
+        const float bed_presence = 0.90f + 0.20f * d.gust_env;
         const float wx_presence = (0.86f + 0.24f * d.gust_env) * wx_scale;
         for (auto &b : d.beds) {
             const bool is_wx = b.realm >= kWeatherScope;
@@ -2949,8 +2968,8 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
         d.spatialise(v, tl, tr, tlp);
         const bool is_amb = v.rule >= 0 && size_t(v.rule) < d.rules.size() && d.rules[size_t(v.rule)].ambient;
         const bool is_ambspot = is_amb && d.rules[size_t(v.rule)].bank == "AMBSPOT";
-        // +3.5 dB presence boost on gothic ambience spots; weather thunder stays quiet and unboosted
-        const float vamb = is_ambspot ? (amb * 1.50f) : (is_amb ? amb : 1.f);
+        // Subtle +1.6 dB presence lift on gothic ambience spots; weather thunder stays quiet and unboosted
+        const float vamb = is_ambspot ? (amb * 1.20f) : (is_amb ? amb : 1.f);
         // The direct spatial gain already includes distance and head shadow.
         // Distant effects should neither flood the room nor duck nearby ambience.
         const float audible = v.spatial && v.has_pos ? std::sqrt(tl * tl + tr * tr) : v.gain;
@@ -3006,12 +3025,12 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
         const float c_norm = std::min(1.f, combat_energy * 0.45f);
         const float c_rate = c_norm > d.combat_env ? 3.0f : 0.42f;
         d.combat_env += (c_norm - d.combat_env) * (1.f - std::exp(-block_dt * c_rate));
-        const float breath = 1.26f - 0.42f * d.combat_env;
+        const float breath = 1.05f - 0.35f * d.combat_env;
         d.pan_ph += 2.f * kPi * 0.052f * block_dt;
         if (d.pan_ph > 2.f * kPi) d.pan_ph -= 2.f * kPi;
         const float drift = 0.055f * std::sin(d.pan_ph);
         const float lp_a = std::min(1.f, 1.f - std::exp(-2.f * kPi * 95.f / float(d.mix_rate)));
-        const float shelf_boost = 0.34f;  // ~+2.6 dB warm gothic low-end weight
+        const float shelf_boost = 0.20f;  // ~+1.6 dB warm gothic low-end weight
         for (size_t f = 0; f < frames; ++f) {
             float l = d.amb_bus[2 * f], r = d.amb_bus[2 * f + 1];
             // Warm gothic low-shelf
@@ -3183,14 +3202,18 @@ void sound_engine_configure(const std::string &map_path) {
 
 void sound_engine_poll(const uint8_t *ram, size_t size) {
     auto &h = host();
-    std::shared_ptr<SoundEngine> e, old_engine;
+    static const std::string env_sound_map = []() -> std::string {
+        const char *p = std::getenv("GDL_SOUND_MAP");
+        return (p && *p) ? std::string(p) : std::string();
+    }();
+    std::shared_ptr<SoundEngine> e, old_ready, old_active;
     std::thread old_loader;
     bool need_disarm = false;
     {
         std::lock_guard<std::mutex> lock(h.m);
-        if (const char *p = std::getenv("GDL_SOUND_MAP"); p && *p && h.wanted != p) h.wanted = p;  // the environment wins
+        if (!env_sound_map.empty() && h.wanted != env_sound_map) h.wanted = env_sound_map;  // the environment wins
         if (h.ready) {  // install a finished load
-            old_engine = std::move(h.engine);
+            old_ready = std::move(h.engine);
             h.engine = std::move(h.ready);
             h.loaded = h.loading;
             h.loading.clear();
@@ -3198,7 +3221,7 @@ void sound_engine_poll(const uint8_t *ram, size_t size) {
             set_sound_event_sink([weak](const SoundEvent &ev) { if (auto s = weak.lock()) s->event(ev); });
         }
         if (h.loading.empty() && h.wanted != h.loaded) {
-            if (h.engine || !h.loaded.empty()) { old_engine = std::move(h.engine); h.loaded.clear(); set_sound_event_sink({}); need_disarm = true; }
+            if (h.engine || !h.loaded.empty()) { old_active = std::move(h.engine); h.loaded.clear(); set_sound_event_sink({}); need_disarm = true; }
             if (h.loader.joinable()) old_loader = std::move(h.loader);  // finished: loading is empty
             if (!h.wanted.empty()) start_load(h, h.wanted);
         }
@@ -3206,7 +3229,9 @@ void sound_engine_poll(const uint8_t *ram, size_t size) {
     }
     if (need_disarm) disarm();
     if (old_loader.joinable()) old_loader.join();
-    old_engine.reset();  // free large PCM banks outside h.m so the audio thread never stalls
+    // Hand retired engines to BedWorker so neither the simulation thread nor the real-time SDL audio thread frees ~858 MB PCM banks.
+    if (old_ready) BedWorker::get().retire_engine(std::move(old_ready));
+    if (old_active) BedWorker::get().retire_engine(std::move(old_active));
     hd_gore_audio_active.store(static_cast<bool>(e), std::memory_order_relaxed);
     if (!e) {
         std::vector<PendingGoreCue> discard;

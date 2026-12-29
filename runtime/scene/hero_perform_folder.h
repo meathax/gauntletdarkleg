@@ -13,7 +13,7 @@
 namespace gdl::scene {
 
 // GDL_HERO_MOTION_DIR, else "motion" beside the hero packs: GDL_HERO_DIR, heroes/ next to the program, art-local/characters of
-// the checkout. Empty: none, the arcade's animation stays.
+// the checkout. Without any the arcade's animation stays, and only its wrists are looked after.
 inline std::filesystem::path performance_folder() {
     if (auto own = gdl::env_path("GDL_HERO_MOTION_DIR"); !own.empty()) return own;
     std::error_code ec;
@@ -23,7 +23,7 @@ inline std::filesystem::path performance_folder() {
     auto project = program.parent_path();
     if (project.filename() == "build") project = project.parent_path();
     if (auto folder = project / "art-local" / "characters" / "motion"; std::filesystem::is_directory(folder, ec)) return folder;
-    return {};
+    return "motion";
 }
 
 // They belong to the enhanced heroes: off with GDL_HD_HEROES=0 or arcade, and with GDL_HERO_MOTION=0.

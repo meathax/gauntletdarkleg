@@ -1415,7 +1415,7 @@ private:
             D3D12_RESOURCE_DESC d{};
             d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;d.Width=ambient_w;d.Height=ambient_h;d.DepthOrArraySize=1;d.MipLevels=1;
             d.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;d.SampleDesc.Count=1;d.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-            D3D12_CLEAR_VALUE cv{};cv.Format=d.Format;
+            D3D12_CLEAR_VALUE cv{};cv.Format=d.Format;cv.Color[3]=1.0f;
             const auto hp=heap_of(D3D12_HEAP_TYPE_DEFAULT);
             ok(device_->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&d,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,&cv,__uuidof(ID3D12Resource),out(ambient_)),"ambient grid");
             device_->CreateShaderResourceView(ambient_.get(),nullptr,srv_cpu(srv_ambient_index));
@@ -1437,6 +1437,7 @@ private:
         auto b=barrier(ambient_.get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
         list_->ResourceBarrier(1,&b);
         D3D12_CPU_DESCRIPTOR_HANDLE rtv=rtv_heap_->GetCPUDescriptorHandleForHeapStart();rtv.ptr+=size_t(rtv_ambient_index)*rtv_size_;
+        if(weight>=1.0f){const float zero[4]={0,0,0,1};list_->ClearRenderTargetView(rtv,zero,0,nullptr);}
         list_->OMSetRenderTargets(1,&rtv,FALSE,nullptr);
         const D3D12_VIEWPORT gv{0,0,float(ambient_w),float(ambient_h),0,1};
         const D3D12_RECT gs{0,0,LONG(ambient_w),LONG(ambient_h)};
@@ -1485,18 +1486,20 @@ private:
         if(!image.fresh&&composite_&&composite_width_==image.width&&composite_height_==image.height&&
            composite_src_==image.color&&composite_seq_==image.sequence&&composite_layer_src_==image.layer&&composite_opacity_==layer_opacity)return result();
         composite_src_=image.color;composite_seq_=image.sequence;composite_layer_src_=image.layer;composite_opacity_=layer_opacity;
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv=rtv_heap_->GetCPUDescriptorHandleForHeapStart();rtv.ptr+=size_t(back_buffers+1)*rtv_size_;
+        bool composite_recreated=false;
         if(!composite_||composite_width_!=image.width||composite_height_!=image.height) {
             if(composite_)slots_[slot_index].garbage.push_back(composite_);   // still read by frames in flight
             const auto hp=heap_of(D3D12_HEAP_TYPE_DEFAULT);
             D3D12_RESOURCE_DESC d{};
             d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;d.Width=image.width;d.Height=image.height;d.DepthOrArraySize=1;d.MipLevels=1;
             d.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;d.SampleDesc.Count=1;d.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-            D3D12_CLEAR_VALUE cv{};cv.Format=d.Format;
+            D3D12_CLEAR_VALUE cv{};cv.Format=d.Format;cv.Color[3]=1.0f;
             ok(device_->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&d,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,&cv,__uuidof(ID3D12Resource),out(composite_)),"composite target");
             composite_width_=image.width;composite_height_=image.height;
+            device_->CreateRenderTargetView(composite_.get(),nullptr,rtv);
+            composite_recreated=true;
         }
-        D3D12_CPU_DESCRIPTOR_HANDLE rtv=rtv_heap_->GetCPUDescriptorHandleForHeapStart();rtv.ptr+=size_t(back_buffers+1)*rtv_size_;
-        device_->CreateRenderTargetView(composite_.get(),nullptr,rtv);
         auto b=barrier(composite_.get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
         list_->ResourceBarrier(1,&b);
         ID3D12DescriptorHeap* heaps[]={srv_heap_.get()};
@@ -1511,6 +1514,7 @@ private:
         li.image_aspect=image.aspect;li.integer=image.layer_integer;
         const hud_layout::Rect lrect=hud_layout::layer_rect(hud_layout::Rect{0,0,w,h},li);
         const bool bars=image.layer_backdrop&&li.layer_aspect>0.1f;
+        if(bars||composite_recreated){const float black[4]={0,0,0,1};list_->ClearRenderTargetView(rtv,black,0,nullptr);}
         const D3D12_RECT scissor{0,0,LONG(image.width),LONG(image.height)};
         const D3D12_RECT cut{LONG(std::floor(lrect.x)),LONG(std::floor(lrect.y)),
                              LONG(std::ceil(lrect.x+lrect.w)),LONG(std::ceil(lrect.y+lrect.h))};
@@ -1913,6 +1917,8 @@ private:
         if(timed)list_->EndQuery(timing_heap_.get(),D3D12_QUERY_TYPE_TIMESTAMP,UINT(timing_points*slot_index+2));
         const double cpu_post_start=measuring_?seconds_now():0;
         hud_free_now_=ui_now_=false;
+        // Before the branch: the post stage gets the layer already composited, but fitted all the same.
+        picture::fitted_hud.store(have&&image.layer&&image.layer_aspect>0.1f, std::memory_order_relaxed);
         if(PostStage* stage=post_stage.load()) {
             // The 2D layer goes into the picture before the post stage (the HUD goes through the CRT).
             if(have&&image.layer)image=composite_layer(image,slot_index,options.hud_opacity);
@@ -1943,7 +1949,12 @@ private:
         // Picture hold: a screen change keeps this picture (before the overlay) to cross-fade from
         if(have)capture_hold(draw,slot);
         // select3d hook: host overlay renderers submit their textures' GPU work before the overlay is recorded
-        if(overlay_)if(OverlayTextureSource* external=overlay_texture_source.load()){external->frame(width_,height_);bind_common(draw);}
+        // Preparation and retirement also need ticks before the first overlay
+        // and after the last one. Only a visible overlay needs bindings restored.
+        if(OverlayTextureSource* external=overlay_texture_source.load()){
+            external->frame(width_,height_);
+            if(overlay_)bind_common(draw);
+        }
         if(overlay_) {
             draw_overlay(*overlay_,draw,slot,slot_index);
             if(overlay_->hud_only&&hud_free_now_&&ui_)draw_overlay_ui(*overlay_,draw,slot,slot_index);

@@ -1019,7 +1019,12 @@ struct VoodooDevice::Impl {
 VoodooDevice::VoodooDevice(Callbacks callbacks):impl_(std::make_unique<Impl>(std::move(callbacks))){}
 VoodooDevice::~VoodooDevice()=default;
 void VoodooDevice::set_callbacks(Callbacks cb){impl_->callbacks=std::move(cb);}
-void VoodooDevice::reset(){auto cb=impl_->callbacks;impl_=std::make_unique<Impl>(std::move(cb));}
+void VoodooDevice::reset(){
+    // Host choices (workers, texture filter, party pixel statistics) are not board state: they outlive a board reset.
+    const auto options=impl_->pixels.render_diagnostics();const auto mode=impl_->pixels.pixel_mode();
+    auto cb=impl_->callbacks;impl_=std::make_unique<Impl>(std::move(cb));
+    impl_->pixels.set_render_options(options.threads,options.anisotropy);impl_->pixels.set_pixel_mode(mode);
+}
 void VoodooDevice::advance(uint64_t ticks){impl_->advance_bus(ticks);}
 uint64_t VoodooDevice::quiet_bus_ticks()const noexcept{
     const auto& p=*impl_;

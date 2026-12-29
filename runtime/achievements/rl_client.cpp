@@ -48,6 +48,7 @@ void LauncherClient::close() {
     if (fd_ >= 0) ::close(fd_);
     fd_ = -1;
 #endif
+    inbox_.clear();
     connected_ = false;
 }
 
@@ -73,6 +74,7 @@ bool LauncherClient::connect(const std::string &version) {
     if (std::strlen(session) >= sizeof addr.sun_path) return false;
     const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return false;
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
     addr.sun_family = AF_UNIX;
     std::strcpy(addr.sun_path, session);
     if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr) != 0) { ::close(fd); return false; }

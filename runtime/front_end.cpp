@@ -57,8 +57,9 @@ constexpr double kEnter=0.22,kLeave=0.16,kStartBlack=0.26,kLift=0.45,kExitBlack=
 // Count only real scene presents. The renderer also produces black holds
 // between installation and the first prepared capture.
 constexpr double kBootSettle=0.35,kBootLift=1.0,kCaptureWait=10.0;
-// Start Game lift: at most this long in black waiting for the new screen's picture.
-constexpr double kAwaitPicture=2.5;
+// Start Game: a valid select picture can arrive well before profile entry and
+// the first hero finish loading. Bound that wait separately from the presenter.
+constexpr double kAwaitPicture=2.5,kAwaitHero=5.0;
 // Quick Join's sparkle when it lights up: this long, and never again within the cooldown.
 constexpr float kSparkleLength=1.1f;
 constexpr double kSparkleCooldown=45.0;
@@ -231,7 +232,7 @@ void FrontEnd::hide(){
             // Start Game: the arcade reports its new screen before it has drawn it; the presenter shows the frozen attract
             // frame meanwhile (measured 0.5 s, build/agent_transitions). The black stays until the new picture is there.
             await_picture_=true;await_since_=now;await_takes_=gpu::picture::shown_b.load(std::memory_order_acquire);
-            lift_when_ready(now);
+            // The next draw also checks the live slots before lifting.
         }else if(hold_black_)curtain_.start(curtain_.value(now),0.0f,now,kLift*slowmo());
     }else leaving_=FrontEndScreen::None;
     hold_black_=false;screen_=FrontEndScreen::None;confirm_=false;starting_=false;
@@ -400,7 +401,6 @@ void FrontEnd::begin_start(){
     const float from=std::max(curtain_.value(now),std::clamp(attract_curtain().value(),0.0f,1.0f));
     curtain_.start(from,1.0f,now,from>=0.999f?0.0:kStartBlack*slowmo());
     start_picture_state_=gpu::picture::state.load(std::memory_order_relaxed);await_picture_=false;
-    start_hold_id_=from<0.05f?gpu::picture::request_hold():0;start_hold_at_=now;   // seamless start: the fly-over is held, not blacked out
 }
 bool FrontEnd::join_pad(uint32_t id){
     const JoinPadInfo *info=pad_info(id);
@@ -428,7 +428,6 @@ void FrontEnd::hold_start(bool on){
         const float from=std::max(curtain_.value(now),std::clamp(attract_curtain().value(),0.0f,1.0f));
         curtain_.start(from,1.0f,now,from>=0.999f?0.0:kStartBlack*slowmo());
         start_picture_state_=gpu::picture::state.load(std::memory_order_relaxed);await_picture_=false;
-        start_hold_id_=from<0.05f?gpu::picture::request_hold():0;start_hold_at_=now;   // seamless start: the fly-over is held, not blacked out
         return;
     }
     if(starting_&&!join_.any_claimed()){
@@ -584,6 +583,9 @@ bool FrontEnd::process_event(const SDL_Event &event){
     case SDL_EVENT_GAMEPAD_REMOVED:
         stick_held_.erase(event.gdevice.which);
         return false;
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+        stick_held_.clear();
+        return false;
     case SDL_EVENT_GAMEPAD_AXIS_MOTION:{
         if(starting_)return true;
         const bool vertical=event.gaxis.axis==SDL_GAMEPAD_AXIS_LEFTY,horizontal=event.gaxis.axis==SDL_GAMEPAD_AXIS_LEFTX;
@@ -607,7 +609,7 @@ bool FrontEnd::process_event(const SDL_Event &event){
             if(confirm_){if(confirm_cursor_!=int(i))play(UiSound::Move);confirm_cursor_=int(i);}
             else if(i<list.size()&&cursor_!=int(i)){
                 if(cursor_>=0&&cursor_<int(list.size())&&list[size_t(cursor_)].action==FrontEndAction::QuickJoin)status_.clear();
-                cursor_=int(i);moved_at_=ImGui::GetTime();play(UiSound::Move);
+                cursor_=int(i);moved_at_=ImGui::GetCurrentContext()?ImGui::GetTime():0.0;play(UiSound::Move);
             }
         }
         return true;
@@ -1025,7 +1027,7 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
     if(interactive){rects_=std::move(rects);confirm_rects_=std::move(confirm_rects);}
 }
 
-void FrontEnd::draw(float ui_scale){
+void FrontEnd::draw(float ui_scale, bool models_ready){
     if(!active()&&!transition_active()){leaving_=FrontEndScreen::None;return;}
     // Diagnostic for layout galleries without controllers (GDL_UI_GALLERY=title):
     // GDL_FRONT_END_DEMO_SLOTS=open (four open slots) or mixed (in game, joining, ready, open).
@@ -1054,7 +1056,7 @@ void FrontEnd::draw(float ui_scale){
     if(display.x<=0||display.y<=0)return;
     namespace L=ui_layout;
     const double clock=now_seconds();
-    lift_when_ready(clock);
+    if(models_ready || clock-await_since_>=kAwaitHero*slowmo())lift_when_ready(clock);
     const float step=std::min(ImGui::GetIO().DeltaTime,0.1f);
     if(active()){
         // Not drawn for a while (Options were open): idleness counts from now.
@@ -1098,18 +1100,9 @@ void FrontEnd::draw(float ui_scale){
         if(!leaving_starting_)draw_screen(leaving_,ui_scale,1.0f-smooth(t),std::round(smooth(t)*8.0f*s),false);
     }
     // Black over the picture: under the slots while a join starts, over everything for Exit to Menu.
-    if(curtain<=0.0f&&!starting_)start_hold_id_=0;
     if(curtain>0.0f){
         ImDrawList *target=exiting_?fg:bg;
-        if(!exiting_&&!hold_black_&&gpu::picture::hold_valid(start_hold_id_)){
-            // Start Game: the held fly-over drifts towards the viewer while the arcade brings up its character
-            // select, then dissolves into it. No black in between.
-            const float k=float(1.0-std::exp(-std::max(0.0,clock-start_hold_at_)/1.6));
-            const float inset=0.5f*(1.0f-1.0f/(1.0f+0.035f*k));
-            const int v=int(255.0f*(1.0f-0.10f*k)+0.5f);
-            target->AddImage(ImTextureID(gpu::picture::hold_texture_id),ImVec2(0,0),display,ImVec2(inset,inset),ImVec2(1.0f-inset,1.0f-inset),
-                             IM_COL32(v,v,v,int(255.0f*curtain+0.5f)));
-        }else target->AddRectFilled(ImVec2(0,0),display,IM_COL32(0,0,0,int(255.0f*curtain+0.5f)));
+        target->AddRectFilled(ImVec2(0,0),display,IM_COL32(0,0,0,int(255.0f*curtain+0.5f)));
     }
     // "Loading..." (ui/loading_text.h): only while the game boots, from the launch's first black frame until the
     // title picture comes up. One shot per run: Exit to Menu, Start Game and fly-over changes never show it.

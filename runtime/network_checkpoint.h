@@ -34,7 +34,9 @@ inline bool get_varint(const std::vector<uint8_t>& in,size_t& at,uint64_t& v) {
     v=0;
     for(unsigned shift=0;shift<64;shift+=7) {
         if(at>=in.size())return false;
-        const uint8_t b=in[at++];v|=uint64_t(b&0x7f)<<shift;
+        const uint8_t b=in[at++];
+        if(shift==63&&b>1)return false;
+        v|=uint64_t(b&0x7f)<<shift;
         if(!(b&0x80))return true;
     }
     return false;
@@ -109,13 +111,13 @@ public:
         if(p.total!=expected_||p.hash!=hash_||p.offset>expected_||p.payload.size()>expected_-p.offset)return false;
         if(p.payload.empty())return true;
         if(p.offset>bytes_.size()) {
-            auto& slot=pending_[p.offset];
-            if(!slot.empty())return slot==p.payload;
+            const auto existing=pending_.find(p.offset);
+            if(existing!=pending_.end())return existing->second==p.payload;
             if(pending_bytes_+p.payload.size()>expected_)return false;
             // A sender uses ~1100-byte chunks: far more waiting chunks than that means 1-byte
             // chunks at scattered offsets, which would cost ~100x the declared size in map nodes.
-            if(pending_.size()>expected_/512+16){pending_.erase(p.offset);return false;}
-            slot=p.payload;pending_bytes_+=slot.size();
+            if(pending_.size()>=expected_/512+16)return false;
+            pending_.emplace(p.offset,p.payload);pending_bytes_+=p.payload.size();
             return true;
         }
         if(!merge(p.offset,p.payload))return false;

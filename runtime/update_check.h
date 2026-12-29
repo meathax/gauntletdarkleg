@@ -13,6 +13,7 @@
 // silent: available() simply stays false.
 
 #include <atomic>
+#include <memory>
 #include <string>
 #include <thread>
 
@@ -55,9 +56,11 @@ public:
     // Where that release is published ("" until available()).
     std::string url() const {return release_page_url(latest());}
 private:
+    struct FetchState;
     bool started_=false;
     std::atomic<bool> available_{false};
     std::string latest_;
+    std::shared_ptr<FetchState> fetch_;
     std::thread worker_;
 };
 

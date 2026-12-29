@@ -93,7 +93,11 @@ void draw(ImDrawList *list, ImVec2 pos, ImVec2 size, float ui_scale, bool side_b
     (void)ui_scale;
     const float u = pic_h / 1080.0f;
     const float dt = std::clamp(ImGui::GetIO().DeltaTime, 0.0f, 0.1f);
-    if (!theme::hud_font_atlas().valid) theme::ensure_loaded(std::string());
+    static uint64_t last_theme_try = 0;
+    if (!theme::hud_font_atlas().valid && (!last_theme_try || now - last_theme_try >= 2000)) {
+        last_theme_try = now ? now : 1;
+        theme::ensure_loaded(std::string());
+    }
     const theme::Image hud_atlas = theme::hud_font_atlas();
     ImFont *font = theme::gothic_font();   // fallback when the HD HUD pack is disabled
     if (!font) font = ui::font(ui::Font::Regular);   // the gothic face failed to load: never dereference null
@@ -191,8 +195,9 @@ void draw(ImDrawList *list, ImVec2 pos, ImVec2 size, float ui_scale, bool side_b
         const bool low = seat.health < kLow;
         const bool critical = seat.health < kCritical;
         const bool recent_buy = st.bought && now - st.bought < 1400;
-        st.refused = 0;
-        const bool want = can_buy && !recent_buy && !seat.card;
+        const bool recent_refusal = st.refused && now - st.refused < 1600;
+        if (st.refused && !recent_refusal) st.refused = 0;
+        const bool want = can_buy && !recent_buy && !recent_refusal && !seat.card;
         if (want && !st.since) st.since = now;
         if (!want) st.since = 0;
         // A pick-up card rising over the plate: out of its way at once.
@@ -238,13 +243,26 @@ void draw(ImDrawList *list, ImVec2 pos, ImVec2 size, float ui_scale, bool side_b
                 list->AddCircleFilled(e, (1.0f + float(i % 3) * 0.5f) * u, IM_COL32(255, 230, 150, int(230 * a)), 8);
             }
             const std::string plus = "+" + std::to_string(std::max(0, st.gain));
-            ImFont *lettering = theme::title_font();
+            ImFont *lettering = theme::title_font() ? theme::title_font() : font;
             const float ppx = std::round(40 * u);
             const ImVec2 ge = lettering->CalcTextSizeA(ppx, FLT_MAX, 0, plus.c_str());
             const ImVec2 at(std::round(c.x - ge.x * 0.5f), std::round(c.y - ge.y * 0.5f - 46 * u * ease_out(t)));
             const float a = t < 0.75f ? 1.0f : (1.0f - t) / 0.25f;
             list->AddText(lettering, ppx, at + ImVec2(2 * u, 2 * u), IM_COL32(0, 0, 0, int(200 * a)), plus.c_str());
             list->AddText(lettering, ppx, at, alpha(mix(kHero[p], IM_COL32(255, 255, 255, 255), 0.25f), a), plus.c_str());
+            g_busy_until = std::max(g_busy_until, now + 50);
+        }
+        // ---- Refused purchase (not enough gold): brief amber-red callout over the player's health slot.
+        if (recent_refusal && placed && !seat.card && seat.in_level) {
+            const float t = float(now - st.refused) / 1600.0f;
+            const float a = t < 0.72f ? 1.0f : (1.0f - t) / 0.28f;
+            const std::string msg = "Need " + std::to_string(std::max(1, st.missing)) + " gold";
+            ImFont *lettering = theme::title_font() ? theme::title_font() : font;
+            const float rpx = std::round(30 * u);
+            const ImVec2 ge = lettering->CalcTextSizeA(rpx, FLT_MAX, 0, msg.c_str());
+            const ImVec2 at(std::round(cx - ge.x * 0.5f), std::round(mid_y - ge.y * 0.5f - 28 * u * ease_out(t)));
+            list->AddText(lettering, rpx, at + ImVec2(2 * u, 2 * u), IM_COL32(0, 0, 0, int(210 * a)), msg.c_str());
+            list->AddText(lettering, rpx, at, IM_COL32(255, 130, 96, int(255 * a)), msg.c_str());
             g_busy_until = std::max(g_busy_until, now + 50);
         }
         if (st.shown <= 0.001f) continue;

@@ -7,32 +7,34 @@
 #include "scene_interp.h"
 
 namespace gdl::scene_render {
+struct EyeNod { float kick[3]={},lean[3]={},stride=0; unsigned serial=0; float applied[2]={}; };     // radians: up, right, roll; world units: right, up, ahead; 0..1
 class FirstPersonCamera {
     using Matrix=gdl::scene::Mat34;
     using Frame=gdl::scene::SceneFrame;
     struct Profile {
         float eye, forward, pitch, lens, rise; // world units, radians and focal length on the 384-line viewport
         int left; // left hand joint
+        float view_lens_deg; // viewmodel vertical FOV in degrees (assets/fx/viewmodels/*.txt "set lens")
     };
     // Frame the whole upper-limb pose with a single lens, aligned to the
     // player's body. Never reorient individual joints or the held item.
     static constexpr Profile poses[]={
-        {4.95f,0.26f,0.71f,193.f,1.10f,  9}, // Warrior
-        {4.70f,0.29f,0.55f,219.f,1.03f, 17}, // Valkyrie
-        {4.68f,0.26f,0.59f,204.f,1.07f, 19}, // Wizard
-        {4.45f,0.20f,0.68f,201.f,1.07f, 10}, // Archer
-        {3.39f,0.30f,0.66f,195.f,1.16f,  8}, // Dwarf
-        {5.21f,0.05f,0.56f,195.f,1.48f,  8}, // Knight
-        {5.02f,0.28f,0.61f,203.f,1.07f, 15}, // Sorceress
-        {4.78f,0.02f,0.56f,199.f,1.44f, 13}, // Jester
-        {5.10f,0.35f,0.70f,201.f,1.14f,  8}, // Minotaur
-        {4.76f,0.31f,0.57f,217.f,1.14f, 16}, // Falconess
-        {4.72f,0.30f,0.56f,200.f,1.10f, 17}, // Jackal
-        {4.56f,0.23f,0.67f,198.f,1.18f, 17}, // Tigress
-        {4.06f,0.23f,0.58f,193.f,1.57f,  8}, // Ogre
-        {5.32f,0.21f,0.55f,206.f,1.52f, 12}, // Unicorn
-        {5.03f,0.27f,0.59f,209.f,1.20f, 13}, // Medusa
-        {4.85f,0.13f,0.59f,195.f,1.22f, 13}, // Hyena
+        {4.95f,0.26f,0.71f,193.f,1.10f,  9, 58.f}, // Warrior
+        {4.70f,0.29f,0.55f,219.f,1.03f, 17, 56.f}, // Valkyrie
+        {4.68f,0.26f,0.59f,204.f,1.07f, 19, 60.f}, // Wizard
+        {4.45f,0.20f,0.68f,201.f,1.07f, 10, 58.f}, // Archer
+        {3.39f,0.30f,0.66f,195.f,1.16f,  8, 62.f}, // Dwarf
+        {5.21f,0.05f,0.56f,195.f,1.48f,  8, 58.f}, // Knight
+        {5.02f,0.28f,0.61f,203.f,1.07f, 15, 57.f}, // Sorceress
+        {4.78f,0.02f,0.56f,199.f,1.44f, 13, 58.f}, // Jester
+        {5.10f,0.35f,0.70f,201.f,1.14f,  8, 64.f}, // Minotaur
+        {4.76f,0.31f,0.57f,217.f,1.14f, 16, 60.f}, // Falconess
+        {4.72f,0.30f,0.56f,200.f,1.10f, 17, 60.f}, // Jackal
+        {4.56f,0.23f,0.67f,198.f,1.18f, 17, 60.f}, // Tigress
+        {4.06f,0.23f,0.58f,193.f,1.57f,  8, 64.f}, // Ogre
+        {5.32f,0.21f,0.55f,206.f,1.52f, 12, 60.f}, // Unicorn
+        {5.03f,0.27f,0.59f,209.f,1.20f, 13, 59.f}, // Medusa
+        {4.85f,0.13f,0.59f,195.f,1.22f, 13, 57.f}, // Hyena
     };
     int owner_=-1;
     double last_=0;
@@ -41,6 +43,9 @@ class FirstPersonCamera {
     fp::Look look_;
     Matrix eye_{};
     float focal_=0;
+    unsigned nod_serial_=0;
+    double nod_time_=-1;
+    float nod_stride_=0;
     int profile_=0;
     static void arms(const gdl::scene::GuestRam& ram,Frame& f,int slot,const Profile& profile,float width) {
         using namespace gdl::scene;
@@ -108,7 +113,76 @@ class FirstPersonCamera {
             return kind==7 && o.node==weapon && o.model_view[11]<1.27f;
         }),order.end());
     }
+    // What this player throws, shoots or casts starts at the arcade's body, which the eye does not see. Near the lens it is moved
+    // aside to where the visible hand or the tip of the staff is (docs/viewmodels.md), and within some steps it is on its own way
+    // again. Only the distance decides, so the picture before gets the same and the motion vectors stay true. Hits are not touched.
+    static void shots(const gdl::scene::GuestRam& ram,Frame& f,int slot,int cls){
+        using namespace gdl::scene;
+        uint32_t mine[48];
+        bool flask[48];
+        int n=0;
+        const uint32_t count=std::min(48u,ram.u32(0x8021CF88u));
+        for(uint32_t i=0;i<count;++i){
+            const uint32_t e=0x8022D610u+i*0xD8u,node=ram.u32(e);
+            if(!node||!ram.ok(node,0x6Cu)||ram.s16(e+0xA8u)!=slot+1)continue;
+            float v[3];
+            ram.floats(e+0x6Cu,v,3);
+            if(!std::isfinite(v[0]+v[1]+v[2])||!(std::hypot(v[0],v[2])>1.e-3f))continue;
+            const int type=ram.i32(e+0x4Cu);
+            flask[n]=type>=0x19&&type<=0x1C;
+            mine[n++]=node;
+        }
+        if(!n)return;
+        // Metres from the eye: a hand that throws, the open palm of a spell, the tip of a staff, an arrow on the bow.
+        const bool palm=cls==2||cls==10,staff=cls==6||cls==14,bow=cls==3||cls==11;
+        const float hand[2][3]={{palm?-.17f:staff?.16f:bow?.05f:.17f,staff?.02f:bow?-.03f:-.10f,palm?.55f:.65f},
+                                {cls%8==7?.17f:-.08f,-.02f,.57f}};                      // a potion flies from the free hand
+        const float half=std::tan(poses[cls>=0&&cls<16?cls:(cls&7)].view_lens_deg*.00872664626f);
+        const float lens=192.f/half*(f.first_person_zoom>0?f.first_person_zoom:1.f);
+        const auto& cam=f.view.cam_matrix;
+        const auto aside=[&](const float* p,float* by,int from){
+            const float* const h=hand[flask[from]];
+            const float ax=h[0]/h[2]*lens/f.view.xscale,ay=(h[1]/h[2]*lens+192.f*f.first_person_lift)/f.view.yscale;
+            float q[3];
+            mat_xform(f.view.view_matrix,p,q);
+            const float t=std::clamp((q[2]-2.5f)/11.5f,0.f,1.f),left=1-t*t*(3-2*t);
+            if(!(q[2]>.2f)||left<=0||std::fabs(q[0])>1.2f*q[2])return false;
+            const float x=(ax*q[2]-q[0])*left,y=(ay*q[2]-q[1])*left;
+            for(int k=0;k<3;++k)by[k]=cam[k]*x+cam[3+k]*y;
+            return true;
+        };
+        const auto flies=[&](uint32_t node){
+            for(int j=0;j<24&&node;++j){
+                for(int k=0;k<n;++k)if(mine[k]==node)return k;
+                node=ram.ok(node,0x1cu)?ram.u32(node+0x18u):0u;
+            }
+            return -1;
+        };
+        for(auto& o:f.objects){
+            float by[3];
+            const int from=o.first_person_arm?-1:flies(o.node);
+            if(from<0||!aside(&o.world[9],by,from))continue;
+            Mat34 move{1,0,0,0,1,0,0,0,1,0,0,0};
+            const auto& m=f.view.view_matrix;
+            for(int k=0;k<3;++k){o.world[9+k]+=by[k];move[9+k]=m[k]*by[0]+m[3+k]*by[1]+m[6+k]*by[2];}
+            o.model_view=mat_concat(move,o.model_view);o.mv_raw=mat_concat(move,o.mv_raw);
+            if(o.alpha_list>=0&&size_t(o.alpha_list)<f.alpha_entries.size())f.alpha_entries[o.alpha_list].matrix=o.model_view;
+        }
+        for(const auto& ps:f.psys){                     // its fire and smoke bend from the hand to the path
+            if(!ps.particle_count||size_t(ps.first_particle)+ps.particle_count>f.particles.size())continue;
+            const int from=flies(ps.node);
+            if(from<0)continue;
+            for(uint32_t i=0;i<ps.particle_count;++i){
+                auto& p=f.particles[ps.first_particle+i];
+                float by[3];
+                if(aside(p.pos,by,from))for(int k=0;k<3;++k){p.pos[k]+=by[k];p.org[k]+=by[k];}
+            }
+        }
+    }
 public:
+    // What the visible hands ask of the eye (viewmodel::Output), one picture later: written by the renderer, taken in update(). Same thread.
+    // `applied`: pitch and yaw in eye_ now; the hands take them off again, or they would trail behind their own blow.
+    static inline EyeNod nods[4];
     int owner() const { return owner_; }
     float yaw() const { return look_.heading; }
     float pitch() const { return look_.pitch; }
@@ -169,14 +243,39 @@ public:
         const float amount=moving?std::min(1.f,travel/(dt*13.f)):0.f;
         if(cut)run_=0;
         run_+=(amount-run_)*-std::expm1(-dt*(amount>run_?9.f:14.f));
-        if(moving)stride_=std::fmod(stride_+travel*3.14159265f/prof.eye,6.2831853f);
+        // With the new hands the head keeps step with them: lowest when a foot lands, over the foot that carries. A picture that was
+        // not drawn again leaves the serial as it was, so they count as gone only after a quarter of a second.
+        auto& nod=nods[slot];
+        const auto recent=[&]{return nod_time_>=0&&now>=nod_time_&&now-nod_time_<.25;};
+        const bool fresh=nod.serial!=nod_serial_,had=recent()&&!cut;
+        if(cut&&!fresh)nod_time_=-1;
+        if(fresh){nod_serial_=nod.serial;nod_time_=now;}
+        const bool hands=recent();
+        if(hands){
+            constexpr float turn=6.2831853f;
+            const auto short_way=[](float a){return a-turn*std::round(a/turn);};
+            const float want=turn*nod.stride;
+            if(had)stride_+=short_way(want-nod_stride_);
+            stride_+=short_way(want-stride_)*(had?-std::expm1(-dt*10):1.f);
+            stride_=std::fmod(stride_+turn,turn);
+            nod_stride_=want;
+        }else if(moving)stride_=std::fmod(stride_+travel*3.14159265f/prof.eye,6.2831853f);
         const float sway=.035f*run_*std::sin(stride_);
-        const float lift=.055f*run_*std::sin(2*stride_);
+        const float lift=.055f*run_*(hands?-std::cos(2*stride_):std::sin(2*stride_));
         const float target=h.feet[1]+prof.eye;
         if(cut||std::fabs(target-height_)>1.5f)height_=target;
         else height_+=(target-height_)*-std::expm1(-dt*22);
         eye_=camera(look_.heading,look_.pitch,h.feet[0]-sway*std::cos(look_.heading),
                     height_+lift,h.feet[2]+sway*std::sin(look_.heading));
+        nod.applied[0]=nod.applied[1]=0;
+        if(hands){                                          // only the picture: heading and aim stay where the stick put them
+            const auto keep=[](float a,float most){return std::isfinite(a)?std::clamp(a,-most,most):0.f;};
+            const float p=-keep(nod.kick[0],.06f),y=keep(nod.kick[1],.06f),r=keep(nod.kick[2],.06f);
+            const float cp=std::cos(p),sp=std::sin(p),cy=std::cos(y),sy=std::sin(y),cr=std::cos(r),sr=std::sin(r);
+            eye_=gdl::scene::mat_concat(eye_,Matrix{{cy*cr+sy*sp*sr,cp*sr,-sy*cr+cy*sp*sr, -cy*sr+sy*sp*cr,cp*cr,sy*sr+cy*sp*cr, sy*cp,-sp,cy*cp,
+                                        keep(nod.lean[0],.15f),keep(nod.lean[1],.15f),keep(nod.lean[2],.15f)}});
+            nod.applied[0]=-p;nod.applied[1]=y;
+        }
         focal_=(384.f*8.f/9.f)/std::tan(fp::fov.load()*.00872664626f);
         profile_=cls;
         return true;
@@ -184,31 +283,45 @@ public:
     // Project a snapshot without advancing the stick or bob a second time
     // when the renderer reconstructs the previous pane for motion vectors.
     void project(const gdl::scene::GuestRam& ram, Frame& f, float width, float zoom=1.f,
-                 float cx=256.f, float cy=192.f) const {
+                 float cx=256.f, float cy=192.f, float height=384.f, bool band=true, bool cap_hfov=false) const {
         using namespace gdl::scene;
         const int slot=owner_;
-        TitleCamera::transform(f,mat_concat(f.view.view_matrix,eye_),focal_*zoom/f.view.xscale);
+        const float pane_h_ratio=height>0.f?height/384.f:zoom;
+        float focal_pane=focal_*pane_h_ratio;
+        if(cap_hfov){
+            constexpr float kMaxTanHalfHfov=1.73205081f; // tan(60 deg): cap split-pane HFOV at 120 deg
+            focal_pane=std::max(focal_pane,.5f*width/kMaxTanHalfHfov);
+        }
+        TitleCamera::transform(f,mat_concat(f.view.view_matrix,eye_),focal_pane/f.view.xscale);
+        f.view.xscale=f.view.yscale=focal_pane;
         f.view.near_z=.035f;
         f.view.xcenter=cx;
         f.view.ycenter=cy;
         f.view.clip_ymin=0;
         f.first_person_slot=slot;
+        // A narrow pane keeps both hands: its lens takes in as much to the sides as a picture of 5:4.
+        // In a whole picture the cabinet's panels cover the lowest 18 percent, just where hands are: there the hands are fitted into the rest.
+        f.first_person_zoom=pane_h_ratio*std::clamp(width/(std::max(height,1.f)*1.25f),.62f,1.f)*(band?.88f:1.f);
+        f.first_person_lift=band?.12f:0.f;
+        shots(ram,f,slot,profile_);
         for(auto& o:f.objects) {
             if(o.billboard_applied){o.model_view=o.mv_raw;apply_billboard(o.model_view,o.billboard_applied,o.has_scale!=0,f.state.billboard_rot);}
             o.sort_key=alpha_sort_key(o.model_view,o.flags);
         }
         rebuild_draw_order(f);
-        arms(ram,f,slot,poses[profile_],std::min(width,682.6667f*zoom));
+        arms(ram,f,slot,poses[profile_],std::min(width,682.6667f*pane_h_ratio));
     }
     void project_pane(const gdl::scene::GuestRam& ram, Frame& f,const split::Pane& pane,
                       unsigned w,unsigned h,float game_width,bool previous) const {
         const float cx=(pane.x+.5f*pane.w)/w, cy=(pane.y+.5f*pane.h)/h;
+        const float pane_h_ratio=float(pane.h)/float(h);
         if(!previous){
             auto& v=fp::views[pane.player];
-            v.cx.store(cx);v.cy.store(cy);v.height.store(float(pane.h)/h);v.width.store(float(pane.w)/w);
+            v.cx.store(cx);v.cy.store(cy);v.height.store(pane_h_ratio);v.width.store(float(pane.w)/float(w));
         }
         f.view.clip_xmin=0;f.view.clip_xmax=512;f.view.clip_ymax=384;
-        project(ram,f,game_width*pane.w/w,pane.zoom,256.f+(cx-.5f)*game_width,384.f*(1.f-cy));
+        const bool split_pane=pane.w<w||pane.h<h;
+        project(ram,f,game_width*pane.w/w,pane_h_ratio,256.f+(cx-.5f)*game_width,384.f*(1.f-cy),384.f*pane_h_ratio,false,split_pane);
     }
     bool apply(const gdl::scene::GuestRam& ram, Frame& f,int slot,double now,float x,float y,float width) {
         if(!update(f,slot,now,x,y,f.view.cam_matrix))return false;

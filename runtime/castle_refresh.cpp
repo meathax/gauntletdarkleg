@@ -22,6 +22,7 @@
 #endif
 #include <windows.h>
 #else
+#include <cerrno>
 #include <csignal>
 #include <spawn.h>
 #include <sys/types.h>
@@ -31,6 +32,7 @@
 #include <cstdint>
 #include <crt_externs.h>
 #include <libproc.h>
+#include <mach/mach_time.h>
 #include <mach-o/dyld.h>
 #endif
 extern char **environ;
@@ -92,6 +94,14 @@ double process_cpu_seconds(unsigned long pid) {
     for(int i=3;i<=15&&(fields>>field);++i){if(i==14)user=std::strtoull(field.c_str(),nullptr,10);if(i==15)kernel=std::strtoull(field.c_str(),nullptr,10);}
     const long hz=sysconf(_SC_CLK_TCK);
     return hz>0?double(user+kernel)/double(hz):-1;
+#elif defined(__APPLE__)
+    proc_taskinfo info{};
+    if(proc_pidinfo(int(pid),PROC_PIDTASKINFO,0,&info,int(sizeof info))==int(sizeof info)) {
+        mach_timebase_info_data_t tb{};
+        if(mach_timebase_info(&tb)!=KERN_SUCCESS||tb.denom==0)return -1;
+        return double(info.pti_total_user+info.pti_total_system)*(double(tb.numer)/double(tb.denom))*1e-9;
+    }
+    return -1;
 #else
     (void)pid;return -1;
 #endif
@@ -181,6 +191,7 @@ int pending_state(const std::filesystem::path& cache,const std::string& key,unsi
         const std::string mine=program_name(getpid()),theirs=program_name(pid_t(pid));
         if(!mine.empty()&&!theirs.empty()&&mine!=theirs)return 0;
     }
+    if(kill(pid_t(pid),0)!=0)return 0;
     const auto end=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms);
     while(kill(pid_t(pid),0)==0) {
         // A preparer this process started and that has ended stays a zombie until reaped, and kill() still
@@ -364,7 +375,14 @@ int spawn_self(const std::vector<std::string>& args,const EnvChanges& env,bool w
     }
     CloseHandle(info.hThread);
     if(wait)CloseHandle(info.hProcess);
-    else{std::lock_guard<std::mutex> lock(g_children_mutex);g_children.push_back(info.hProcess);}
+    else{
+        std::lock_guard<std::mutex> lock(g_children_mutex);
+        g_children.erase(std::remove_if(g_children.begin(),g_children.end(),[](HANDLE h){
+            if(WaitForSingleObject(h,0)==WAIT_OBJECT_0){CloseHandle(h);return true;}
+            return false;
+        }),g_children.end());
+        g_children.push_back(info.hProcess);
+    }
     return result;
 #else
     std::string path;
@@ -414,13 +432,22 @@ int spawn_self(const std::vector<std::string>& args,const EnvChanges& env,bool w
     posix_spawnattr_destroy(&attr);
     if(r!=0)return -1;
     if(child)*child=static_cast<unsigned long>(pid);
-    if(!wait){std::lock_guard<std::mutex> lock(g_children_mutex);g_children.push_back(pid);return 0;}
+    auto record_child=[](pid_t p){
+        std::lock_guard<std::mutex> lock(g_children_mutex);
+        g_children.erase(std::remove_if(g_children.begin(),g_children.end(),[](pid_t existing){
+            int st=0;
+            const pid_t w=waitpid(existing,&st,WNOHANG);
+            return w==existing||(w<0&&errno==ECHILD);
+        }),g_children.end());
+        g_children.push_back(p);
+    };
+    if(!wait){record_child(pid);return 0;}
     const auto end=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms);
     for(;;) {
         int status=0;const pid_t done=waitpid(pid,&status,WNOHANG);
         if(done==pid)return WIFEXITED(status)?WEXITSTATUS(status):1;
         if(done<0)return -1;
-        if(std::chrono::steady_clock::now()>=end)return -2;
+        if(std::chrono::steady_clock::now()>=end){record_child(pid);return -2;}
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 #endif

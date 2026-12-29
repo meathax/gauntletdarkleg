@@ -73,7 +73,9 @@
 #include "../scene_render/split_signal.h"
 #include "../user_data_path.h"
 #include "rt/rt_lighting.h"      // gdl::rt::device_supported: the host greys the ray-tracing options when the card cannot trace
+#include "rt/rt_guides.h"        // gdl::rt::clear(owner) on synchronous renderer swap
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -532,37 +534,96 @@ public:
     // pages written since the buffer's own snapshot are copied; every other page of it already holds the same bytes.
     void copy_ram(int slot, const SceneLive::Published& p) {
         std::vector<uint8_t>& ram = ram_pool_[static_cast<size_t>(slot)];
-        constexpr size_t kPages = gdl::scene::kGuestRamSize / 4096;
+        constexpr size_t kPages = kRamPages;
         uint64_t copied = kPages;
         bool full = true;
         if (page_log_on_) {
-            if (w_page_seq_.empty()) { w_page_seq_.assign(kPages, 0); w_slot_seq_.assign(ram_pool_.size(), 0); }
+            if (w_slot_dirty_.empty()) {
+                w_slot_dirty_.assign(ram_pool_.size(), {});
+                w_slot_seq_.assign(ram_pool_.size(), 0);
+            }
             uint64_t reset = 0;
+            bool all_dirty = false;
+            std::array<uint64_t, kRamMaskWords> delta{};
             {
                 std::lock_guard lock(page_log_.mutex);
                 reset = page_log_.reset_sequence;
                 // only the lists up to this capture: a later capture's pages stay for the buffer that takes that capture
                 while (!page_log_.entries.empty() && page_log_.entries.front().sequence <= p.sequence) {
                     PageLog::Entry& e = page_log_.entries.front();
-                    if (e.all) std::fill(w_page_seq_.begin(), w_page_seq_.end(), e.sequence);
-                    else for (const uint32_t page : e.pages) if (page < kPages) w_page_seq_[page] = e.sequence;
+                    if (e.all) all_dirty = true;
+                    else if (!all_dirty) {
+                        for (const uint32_t page : e.pages)
+                            if (page < kPages) delta[page >> 6] |= uint64_t{1} << (page & 63u);
+                    }
                     if (page_log_.spare.size() < 8) { e.pages.clear(); page_log_.spare.push_back(std::move(e.pages)); }
                     page_log_.entries.pop_front();
                 }
             }
+            if (all_dirty) {
+                for (auto& mask : w_slot_dirty_) mask.fill(~uint64_t{0});
+            } else {
+                for (auto& mask : w_slot_dirty_)
+                    for (size_t w = 0; w < kRamMaskWords; ++w) mask[w] |= delta[w];
+            }
             const uint64_t have = w_slot_seq_[static_cast<size_t>(slot)];     // the capture this buffer holds (0: none)
             full = !have || have < reset || have >= p.sequence || ram.size() != gdl::scene::kGuestRamSize || p.ram.size() != gdl::scene::kGuestRamSize;
+            auto& dirty = w_slot_dirty_[static_cast<size_t>(slot)];
             if (!full) {
                 copied = 0;
                 const uint8_t* const src = p.ram.data();
                 uint8_t* const dst = ram.data();
-                for (size_t page = 0; page < kPages;) {
-                    if (w_page_seq_[page] <= have) { ++page; continue; }
-                    size_t end = page + 1;
-                    while (end < kPages && w_page_seq_[end] > have) ++end;
-                    std::memcpy(dst + page * 4096, src + page * 4096, (end - page) * 4096);
-                    copied += end - page;
-                    page = end;
+                size_t run_start = kPages;
+                for (size_t w = 0; w < kRamMaskWords; ++w) {
+                    uint64_t bits = dirty[w];
+                    if constexpr (kPages % 64 != 0) {
+                        if (w == kRamMaskWords - 1) bits &= (uint64_t{1} << (kPages % 64)) - 1u;
+                    }
+                    if (!bits) {
+                        if (run_start < kPages) {
+                            const size_t run_end = w * 64;
+                            std::memcpy(dst + run_start * 4096, src + run_start * 4096, (run_end - run_start) * 4096);
+                            copied += run_end - run_start;
+                            run_start = kPages;
+                        }
+                        continue;
+                    }
+                    if (bits == ~uint64_t{0} && w * 64 + 64 <= kPages) {
+                        if (run_start == kPages) run_start = w * 64;
+                        continue;
+                    }
+                    unsigned bit = 0;
+                    if (run_start < kPages) {
+                        const unsigned ones = static_cast<unsigned>(std::countr_one(bits));
+                        if (ones < 64) {
+                            const size_t run_end = std::min(w * 64 + ones, kPages);
+                            std::memcpy(dst + run_start * 4096, src + run_start * 4096, (run_end - run_start) * 4096);
+                            copied += run_end - run_start;
+                            run_start = kPages;
+                        }
+                        bit = ones;
+                        bits = (ones >= 64) ? 0ull : (bits >> ones);
+                    }
+                    while (bits) {
+                        const unsigned skip = static_cast<unsigned>(std::countr_zero(bits));
+                        bit += skip;
+                        bits >>= skip;
+                        const unsigned ones = static_cast<unsigned>(std::countr_one(bits));
+                        const size_t start = w * 64 + bit;
+                        if (bit + ones >= 64 && w * 64 + 64 <= kPages) {
+                            run_start = start;
+                            break;
+                        }
+                        const size_t end = std::min(start + ones, kPages);
+                        std::memcpy(dst + start * 4096, src + start * 4096, (end - start) * 4096);
+                        copied += end - start;
+                        bit += ones;
+                        bits = (ones >= 64) ? 0ull : (bits >> ones);
+                    }
+                }
+                if (run_start < kPages) {
+                    std::memcpy(dst + run_start * 4096, src + run_start * 4096, (kPages - run_start) * 4096);
+                    copied += kPages - run_start;
                 }
                 if (ram_verify_) {
                     uint64_t differing = 0;
@@ -570,15 +631,19 @@ public:
                     pool_mismatches_.fetch_add(differing, std::memory_order_relaxed);
                 }
             }
+            dirty.fill(0);
             w_slot_seq_[static_cast<size_t>(slot)] = p.sequence;
         }
         if (full) ram = p.ram;                          // assignment keeps the capacity: no allocation in steady state
         pool_copies_.fetch_add(1, std::memory_order_relaxed);
         pool_pages_copied_.fetch_add(copied, std::memory_order_relaxed);
     }
+    static constexpr size_t kRamPages = gdl::scene::kGuestRamSize / 4096;
+    static constexpr size_t kRamMaskWords = (kRamPages + 63) / 64;
     PageLog page_log_;
     bool page_log_on_ = false, ram_verify_ = false;                 // set in the constructor
-    std::vector<uint64_t> w_page_seq_, w_slot_seq_;                 // preparation thread: per page the last capture that found it written; per buffer the capture it holds
+    std::vector<std::array<uint64_t, kRamMaskWords>> w_slot_dirty_; // preparation thread: per-slot dirty-page bitmask since that buffer's snapshot
+    std::vector<uint64_t> w_slot_seq_;                              // preparation thread: per buffer the capture it holds
     std::atomic<uint64_t> pool_copies_{0}, pool_pages_copied_{0}, pool_mismatches_{0};
     std::atomic<double> prep_cpu_ms_{0.0};
     std::atomic<uint64_t> swaps_at_[256] = {};
@@ -1119,8 +1184,11 @@ private:
         // [player camera] a pulled-back or panned view shows more than the game's: the cull widens with it
         if(first){
             const auto eye=gdl::scene_render::FirstPersonCamera::capture_view(item->frame,player,item->frame.view.cam_matrix);
-            gdl::scene_render::select_draw_distance(gr,item->frame,current_aspect_.load(),3.1f,true,
-                                                    draw_distance_.load(),&eye);
+            const float asp = view_aspect();
+            const float fp_aspect = asp > 0.0f ? asp : (wide_.load(std::memory_order_relaxed) ? current_aspect_.load(std::memory_order_relaxed) : 4.0f / 3.0f);
+            gdl::scene_render::select_draw_distance(gr,item->frame,fp_aspect,3.1f,true,
+                                                    draw_distance_.load(),&eye,
+                                                    gdl::fp::fov.load(std::memory_order_relaxed));
         } else if (gdl::scene_render::split::active(item->frame))   // the game's split header (runtime/splitscreen.h)
             gdl::scene_render::select_wide(gr, item->frame, current_aspect_.load(), nullptr,
                                            cull_margin_.load(std::memory_order_relaxed) * rig_need, current_fill_band_.load());
@@ -1792,27 +1860,43 @@ private:
         }
         if (!worker_.joinable()) worker_ = std::thread([this] { work(); });
         if (!retirer_.joinable()) retirer_ = std::thread([this] { retire(); });        // Captures the preparation thread has finished, in order.
-        // Drain all live captures (and any prewarm items preceding them) immediately, but cap trailing
-        // pure-prewarm items per frame so prewarm bursts never cause a single-frame upload spike.
+        // Drain all live captures (and any prewarm items preceding them) immediately under a single lock,
+        // capping trailing pure-prewarm items per frame so prewarm bursts never cause a single-frame upload spike.
         constexpr unsigned kMaxPrewarmPerFrame = 3;
-        unsigned prewarm_adopted = 0;
-        for (;;) {
-            std::unique_ptr<Item> item;
-            {
-                std::lock_guard lock(queue_mutex_);
-                row_.queue = static_cast<uint32_t>(queue_.size());
-                if (queue_.empty()) break;
-                if (queue_.front()->ram < 0 && prewarm_adopted >= kMaxPrewarmPerFrame) {
-                    const bool live_behind = std::any_of(queue_.begin(), queue_.end(),
-                                                         [](const std::unique_ptr<Item>& q) { return q->ram >= 0; });
-                    if (!live_behind) break;
-                }
-                item = std::move(queue_.front()); queue_.pop_front();
+        drain_scratch_.clear();
+        {
+            std::lock_guard lock(queue_mutex_);
+            size_t last_live = 0;
+            bool has_live = false;
+            for (size_t i = 0; i < queue_.size(); ++i) {
+                if (queue_[i]->ram >= 0) { last_live = i; has_live = true; }
             }
-            if (item->ram < 0) ++prewarm_adopted;
-            if (item->readopt && build_ && build_->readopt_id == item->readopt) finish_readopt(true);
+            unsigned prewarm_adopted = 0;
+            size_t take_n = 0;
+            for (size_t i = 0; i < queue_.size(); ++i) {
+                const bool is_prewarm = queue_[i]->ram < 0;
+                if (is_prewarm && prewarm_adopted >= kMaxPrewarmPerFrame && (!has_live || i > last_live)) break;
+                if (is_prewarm) ++prewarm_adopted;
+                ++take_n;
+            }
+            drain_scratch_.reserve(take_n);
+            for (size_t i = 0; i < take_n; ++i) {
+                drain_scratch_.push_back(std::move(queue_.front()));
+                queue_.pop_front();
+            }
+            row_.queue = static_cast<uint32_t>(queue_.size());
+        }
+        for (auto& item : drain_scratch_) {
+            bool installed_readopt = false;
+            if (item->readopt && build_ && build_->readopt_id == item->readopt) {
+                const auto* prev_renderer = renderer_.get();
+                finish_readopt(true);
+                installed_readopt = renderer_.get() != prev_renderer;
+            }
+            if (item->readopt && !installed_readopt) item->textures.clear();   // abandoned or failed rebuild: never adopt mismatched variants into the old renderer
             take(std::move(item));
         }
+        drain_scratch_.clear();
         if (!last_item_ || !ram_ || before_reset()) { row_.result = 1; count_fallback(in_window); return false; }
         // A level / screen change whose capture is still being prepared (more than about a frame and a half): the old scene is
         // stale, the game already draws the new one, so the arcade scanout is shown until the capture is ready, then the scene
@@ -2058,7 +2142,13 @@ private:
         }
         image.target_width = tw; image.target_height = th; image.upscale = up; image.inputs_readable = readable;
         image.fresh = false; image.reset_history = false; image.held = true;
-        image.temporal_inputs_valid = held_image_.has_value();
+        // Held frames reuse the previous picture; motion vectors and prev_view belong to the prior move and would
+        // smear temporal upscalers / frame generators if fed as live motion.
+        image.temporal_inputs_valid = false;
+        if (held_image_ && readable && !inputs_in_read_ && depth_ && motion_) {
+            input_transition(cmd, kInputRead, true);
+            inputs_in_read_ = true;
+        }
         image.depth_state = inputs_in_read_ ? kInputRead : D3D12_RESOURCE_STATE_DEPTH_WRITE;
         image.motion_state = inputs_in_read_ ? kInputRead : D3D12_RESOURCE_STATE_RENDER_TARGET;
         transition(cmd, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -2642,6 +2732,7 @@ private:
         }
         if (renderer_) renderer_->wait_for_gpu();
         gdl::gpu::wait_for_queue_idle(context);
+        if (renderer_) gdl::rt::clear(renderer_.get());
         std::shared_ptr<gdl::scene_render::SceneRenderer> installed(std::move(next));
         installed->set_retire_sink([this](std::shared_ptr<void> p) { { std::lock_guard sink_lock(queue_mutex_); garbage_.push_back(std::move(p)); } retire_cv_.notify_one(); });
         std::shared_ptr<gdl::scene_render::SceneRenderer> old_renderer;
@@ -2793,6 +2884,7 @@ private:
     std::mutex queue_mutex_, renderer_mutex_;
     std::deque<std::unique_ptr<Item>> queue_;
     std::vector<std::vector<uint8_t>> ram_pool_;
+    std::vector<std::unique_ptr<Item>> drain_scratch_;
     std::vector<int> ram_free_;
     std::vector<gdl::scene::SceneFrame> spare_frames_;      // under queue_mutex_: frames to reuse for the next captures
     std::unordered_map<uint32_t, MeshRefs> w_meshes_;
@@ -3539,7 +3631,8 @@ void scene_source_apply(const std::vector<std::pair<std::string, std::string>>& 
     for (const auto& v : variables) {
         if (v.first != "GDL_SCENE_ANISO") continue;
         const char* old = scene_getenv("GDL_SCENE_ANISO");
-        if (!old || std::string(old) != v.second) {
+        const char* cur = (old && *old) ? old : "1";
+        if (v.second != cur) {
             scene_putenv("GDL_SCENE_ANISO", v.second.c_str());
             recreate = true;
         }
