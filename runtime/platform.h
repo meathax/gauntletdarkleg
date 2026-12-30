@@ -58,7 +58,7 @@ public:
     void present_frame(const std::shared_ptr<const VideoFrame>& frame);
     void present_idle();
     PlatformPresentationDiagnostics presentation_diagnostics() const;
-    std::chrono::steady_clock::duration presentation_delay() const;
+    std::chrono::steady_clock::duration presentation_delay(const VideoFrame* frame=nullptr) const;
     bool presentation_due() const {return presentation_delay()==std::chrono::steady_clock::duration::zero();}
     void open_settings();
     bool settings_open() const;

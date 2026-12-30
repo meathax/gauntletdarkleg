@@ -5091,7 +5091,7 @@ int gdl_main(int argc,char **argv) {
                     // The hidden castle preparer has nobody to draw for: its software-drawn screens took a whole core, and the
                     // memory bandwidth, from the boot a first start is waiting for ("ready" does need its GPU pictures).
                     const bool undrawn=prepare_castle&&!prepare_graphics&&headless;
-                    const auto delay=undrawn?std::chrono::steady_clock::duration(std::chrono::milliseconds(4)):platform->presentation_delay();
+                    const auto delay=undrawn?std::chrono::steady_clock::duration(std::chrono::milliseconds(4)):platform->presentation_delay(frame.get());
                     const bool due=!undrawn&&delay==std::chrono::steady_clock::duration::zero();
                     if(undrawn){}
                     else if(frame&&headless&&no_pixels){if(!booting&&due){platform->present_idle();presented=true;}}

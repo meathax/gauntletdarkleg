@@ -755,6 +755,9 @@ if(GDL_BUILD_TESTS)
   add_executable(gdl_audio_output_tests tests/audio_output_tests.cpp)
   target_link_libraries(gdl_audio_output_tests PRIVATE gdl_audio_output)
   add_test(NAME dcs_pcm_capture_and_host_routing COMMAND gdl_audio_output_tests)
+  add_executable(gdl_audio_pacing_tests tests/audio_pacing_tests.cpp)
+  target_include_directories(gdl_audio_pacing_tests PRIVATE runtime)
+  add_test(NAME audio_pacing_and_recovery COMMAND gdl_audio_pacing_tests)
   add_executable(gdl_sound_events_tests tests/sound_events_tests.cpp)
   target_link_libraries(gdl_sound_events_tests PRIVATE gdl_audio_output)
   add_test(NAME sound_event_tap COMMAND gdl_sound_events_tests)
@@ -1249,6 +1252,7 @@ if(GDL_BUILD_TESTS)
     gdl_output_paths_tests
     gdl_runtime_tests
     gdl_audio_output_tests
+    gdl_audio_pacing_tests
     gdl_sound_events_tests
     gdl_sound_engine_tests
     gdl_audio_stems_tests
@@ -1276,6 +1280,7 @@ if(GDL_BUILD_TESTS)
     lan_multiplayer_transport
     runtime_memory_fpu_cp0
     dcs_pcm_capture_and_host_routing
+    audio_pacing_and_recovery
     real_frame_handoff_capture
     voodoo_command_legacy_fifos
     voodoo_pixel_raster

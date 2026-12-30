@@ -923,6 +923,9 @@ struct Platform::Impl {
     const std::string session=std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     int texture_width=0,texture_height=0;
     PresentationClock presentation_clock;
+#if defined(__linux__)
+    PresentationClock repeat_clock;
+#endif
     std::shared_ptr<const VideoFrame> uploaded_frame;
     PlatformPresentationDiagnostics presentation_stats;
     PresentationEffects effects;
@@ -1222,7 +1225,11 @@ struct Platform::Impl {
         seen_format_serial=bus.format_serial();
         SDL_AudioSpec device{},now{};
         if(!bus.native_spec(device))return;
-        if(SDL_GetAudioDeviceFormat(bus.device(),&now,nullptr))device.format=now.format;
+        int period_frames=0;
+        if(SDL_GetAudioDeviceFormat(bus.device(),&now,&period_frames))device.format=now.format;
+#if defined(__linux__)
+        audio_recovery.set_period_ms(period_frames>0&&now.freq>0?1000.0*period_frames/now.freq:15.0);
+#endif
         audio_stats.device_rate=device.freq;audio_stats.device_channels=device.channels;device_format=device.format;
         dev_channels.store(device.channels);dev_format.store(int(device.format));dev_rate.store(device.freq);
     }
@@ -2566,7 +2573,11 @@ struct Platform::Impl {
         }
         // Reserve the next presentation at frame START. SDL_RenderPresent may
         // block on VSync; its elapsed time already counts toward the cap.
-        presentation_clock.begin_frame(std::chrono::steady_clock::now(),presentation_cap());
+        const auto frame_start=std::chrono::steady_clock::now();
+        presentation_clock.begin_frame(frame_start,presentation_cap());
+#if defined(__linux__)
+        repeat_clock.begin_frame(frame_start,60);
+#endif
         ImGui::SetCurrentContext(imgui);
         check(SDL_SetRenderDrawColor(renderer,0,0,0,255),"clear color");
         check(SDL_RenderClear(renderer),"clear");
@@ -3186,8 +3197,22 @@ double Platform::audio_queue_ms() const {
     return double(impl->audio_queue_smooth.load(std::memory_order_relaxed));
 }
 void Platform::set_audio_reserve_ms(double ms){impl->audio_reserve_ms.store(float(std::clamp(ms,0.0,400.0)),std::memory_order_relaxed);}
-std::chrono::steady_clock::duration Platform::presentation_delay()const {
-    return impl->presentation_clock.delay(std::chrono::steady_clock::now(),impl->presenter?Impl::presenter_tick_rate:impl->presentation_cap());
+std::chrono::steady_clock::duration Platform::presentation_delay([[maybe_unused]] const VideoFrame* frame)const {
+    const auto now=std::chrono::steady_clock::now();
+    const unsigned cap=impl->presenter?Impl::presenter_tick_rate:impl->presentation_cap();
+    const auto delay=impl->presentation_clock.delay(now,cap);
+#if defined(__linux__)
+    // An uncapped SDL loop can spend a core drawing the same scanout
+    // while the simulation falls behind. Under audio pressure only, let
+    // the UI redraw at 60 Hz. A new frame bypasses this extra wait on
+    // the very next event poll (at most 1 ms), even on fast displays.
+    if(frame && frame==impl->uploaded_frame.get() && !impl->presenter && (!cap||cap>60) &&
+       (!impl->sdl_vsync_on||impl->sdl_vsync_unreliable) && !impl->audio_paused.load(std::memory_order_relaxed)) {
+        const double queue=audio_queue_ms();
+        if(queue>=0 && queue<85)return std::max(delay,impl->repeat_clock.delay(now,60));
+    }
+#endif
+    return delay;
 }
 void Platform::submit_audio(const float *stereo,size_t frames,unsigned source_rate,float frequency_ratio,unsigned channels) {
     if(!stereo||!frames)return;
@@ -3261,19 +3286,26 @@ void Platform::audio_feeder_main() {
         }
         if(I.audio_feeder_stop.load(std::memory_order_acquire))return;
         // A stalled producer cannot refill the queue from feed_audio().
-        // Let the feeder bridge long gaps in small increments (only past one 30 Hz game tick). The first
-        // increment fades the last sample, subsequent ones are pure silence.
+        // Catch an impending missed device read even when the simulation
+        // is still rendering. Long stalls still fade out into silence.
         if(I.audio_watch_stalls) {
             const auto now=std::chrono::steady_clock::now();
-            if(now>=next_silence_check && now-I.audio_last_feed>=std::chrono::milliseconds(45)) {
+            const auto gap=now-I.audio_last_feed;
+            if(now>=next_silence_check && gap>=std::chrono::milliseconds(I.audio_recovery.stall_check_ms())) {
                 next_silence_check=now+std::chrono::milliseconds(5);
                 std::lock_guard lock(I.audio_feed_mutex);
                 if(I.audio && !I.audio_paused.load()) {
                     const int queued=SDL_GetAudioStreamQueued(I.audio);
                     const size_t frames=I.source_rate/25, samples=frames*I.source_channels;
-                    const size_t low_water_bytes=(size_t(I.source_rate)*15/1000)*I.source_channels*sizeof(float);
+                    const size_t low_water_bytes=size_t(I.source_rate*I.audio_recovery.low_water_ms()/1000)*I.source_channels*sizeof(float);
                     // Reuse the priming buffer, with no allocation on the idle path.
                     if(queued>=0 && size_t(queued)<low_water_bytes && I.audio_silence_buf.size()>=samples) {
+                        if(queued>0 && I.audio_has_last && gap<std::chrono::milliseconds(100)) {
+                            const size_t bridge=I.audio_recovery.bridge(I.audio_silence_buf.data(),I.source_channels,I.source_rate);
+                            if(bridge && SDL_PutAudioStreamData(I.audio,I.audio_silence_buf.data(),int(bridge*I.source_channels*sizeof(float))))
+                                continue;
+                        }
+                        if(gap<std::chrono::milliseconds(45))continue;
                         gdl::audio_cushion(I.audio_silence_buf.data(),frames,I.source_channels,I.source_rate,
                                            queued && I.audio_has_last ? I.audio_last_frame : nullptr);
                         if(SDL_PutAudioStreamData(I.audio,I.audio_silence_buf.data(),int(samples*sizeof(float)))) {
@@ -3344,6 +3376,7 @@ void Platform::feed_audio(const float *stereo,size_t frames,unsigned source_rate
         }
         impl->next_audio_open_attempt={};
     }else if(source_rate!=impl->source_rate||channels!=impl->source_channels) {
+        impl->audio_recovery.reset();
         check(SDL_SetAudioStreamFormat(impl->audio,&spec,nullptr),"audio source rate");impl->source_rate=source_rate;impl->source_channels=channels;impl->audio_has_last=false;
         const size_t stall_samples=size_t(source_rate/25)*channels;
         if(impl->audio_silence_buf.size()<stall_samples)impl->audio_silence_buf.resize(stall_samples);
@@ -3417,7 +3450,7 @@ void Platform::feed_audio(const float *stereo,size_t frames,unsigned source_rate
                 else{impl->audio_slow_windows=0;impl->audio_fast_windows=ratio>0.99?impl->audio_fast_windows+1:0;}
                 if(!impl->audio_follow&&impl->audio_slow_windows>=2) {
                     impl->audio_follow=true;
-                    std::cerr<<"Host audio: the game runs at "<<int(ratio*100.0+0.5)<<"% of real time; short faded gaps fill the shortfall\n";
+                    std::cerr<<"Host audio: the game runs at "<<int(ratio*100.0+0.5)<<"% of real time; audio recovery active\n";
                 }else if(impl->audio_follow&&impl->audio_fast_windows>=2) {
                     impl->audio_follow=false;
                     std::cerr<<"Host audio: the game is back at full speed\n";
@@ -3583,6 +3616,7 @@ void Platform::set_audio_paused(bool paused) {
     std::lock_guard feed_lock(impl->audio_feed_mutex);
     if(impl->audio_paused.load(std::memory_order_relaxed)==paused)return;
     if(impl->audio) {
+        if(paused)impl->audio_recovery.reset();
         // The bus skips the game's streams (DCS and HD engine) while paused, so their queues freeze; menu sounds keep playing.
         if(!paused) {
             const float gain=impl->game_gain();
