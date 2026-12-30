@@ -241,6 +241,30 @@ def main():
         if render.count(old)!=1:raise ValueError('Pinned texture combine input changed')
         render=render.replace(old,new)
         changes.append({'old':old,'new':new,'count':1,'purpose':'Use matched HD outfit colour before TMU combine, keeping arcade alpha.'})
+    # The two most frequent Linux rasterizers have both TMUs enabled but
+    # TMU0 just forwards TMU1. Keep the original lookup key (including the
+    # TMU0 state) and specialize only the scanline callback, never live modes.
+    old='#define RASTERIZER(generic, fbzcp, alpha, fog, fbz, tex0, tex1)'
+    new='''static constexpr u32 gdl_raster_flags(u32 flags, u32 tex0)
+{
+    // In mode 9 all combine bits are zero, for RGB and alpha alike:
+    // (other * ((0 ^ 255) + 1) >> 8) + 0 == other. No config override.
+    // The exact flags exclude TMU0 local identity (also normalized to zero
+    // equation bits), and TMU1 already supplies a bounded RGBA texel.
+    constexpr u32 both = rasterizer_params::GENERIC_TEX0 | rasterizer_params::GENERIC_TEX1
+                       | rasterizer_params::GENERIC_TEX1_IDENTITY;
+    return flags == both && tex0 == 9 ? flags & ~rasterizer_params::GENERIC_TEX0 : flags;
+}
+
+'''+old
+    if render.count(old)!=1:raise ValueError('Pinned rasterizer macro changed')
+    render=render.replace(old,new)
+    changes.append({'old':old,'new':new,'count':1,'purpose':'Identify exact TMU0 pass-through states.'})
+    old='&voodoo_renderer::rasterizer<generic, fbzcp, fbz, alpha, fog, tex0, tex1>'
+    new=old.replace('<generic,','<gdl_raster_flags(generic, tex0),')
+    if render.count(old)!=1:raise ValueError('Pinned rasterizer callback changed')
+    render=render.replace(old,new)
+    changes.append({'old':old,'new':new,'count':1,'purpose':'Skip unused TMU0 sample, optional filtering and gradients in pass-through callbacks.'})
     # Measured GDL states use the same exact template as upstream predefinitions.
     # Keep the additions outside the immutable vendor tree and retain fallback.
     old='static_rasterizer_info s_predef_raster_table[] =\n{\n'

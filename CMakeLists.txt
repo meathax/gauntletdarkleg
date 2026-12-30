@@ -92,6 +92,12 @@ set(GDL_GENERATED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/recomp/generated" CACHE PATH 
 set(GDL_RECOMPILER_BUILD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/n64recomp" CACHE PATH "Configured and built N64Recomp tool directory")
 set(GDL_DCS_SOURCES runtime/adsp2104.cpp runtime/dcs2.cpp runtime/dcs_stems.cpp)
 set(GDL_HARDWARE_SOURCES runtime/hardware.cpp runtime/ide.cpp runtime/ide_overlay.cpp runtime/fsys.cpp runtime/file_service.cpp runtime/vegas_io.cpp runtime/ioasic.cpp runtime/uart16550.cpp ${GDL_DCS_SOURCES})
+# Linux IR PGO trains FsysDisk::open_shared in the C++20 game. The C++17
+# menu also compiles fsys.cpp, where path::u8string() otherwise produces a
+# different function under the same profile key. Keep both copies identical.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  set_property(SOURCE runtime/fsys.cpp APPEND PROPERTY COMPILE_OPTIONS -std=gnu++20)
+endif()
 
 add_library(gdl_output_paths STATIC runtime/output_paths.cpp)
 target_include_directories(gdl_output_paths PUBLIC runtime)

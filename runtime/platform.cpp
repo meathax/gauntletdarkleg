@@ -2286,6 +2286,25 @@ struct Platform::Impl {
         texture=nullptr;texture_width=texture_height=0;
         presentation_clock.reset();
     }
+    void upload_sdl_image(const void *pixels,int width,int height,int pitch) {
+        // Invalidate first, but keep the old storage alive if the raw input aliases it.
+        const auto previous=std::move(uploaded_frame);
+        try {
+            if(!texture||width!=texture_width||height!=texture_height) {
+                if(texture)SDL_DestroyTexture(texture);
+                texture=SDL_CreateTexture(renderer,SDL_PIXELFORMAT_RGBA32,SDL_TEXTUREACCESS_STREAMING,width,height);
+                if(!texture)throw std::runtime_error(SDL_GetError());
+                texture_width=width;texture_height=height;
+                check(SDL_SetTextureScaleMode(texture,(settings.integer_scaling||settings.scaling_filter=="nearest")?SDL_SCALEMODE_NEAREST:SDL_SCALEMODE_LINEAR),"scaling filter");
+            }
+            const auto processed=effects.process(pixels,width,height,pitch,settings);
+            check(SDL_UpdateTexture(texture,nullptr,processed,effects.output_pitch()),"frame upload");
+            ++presentation_stats.texture_uploads;
+        }catch(...) {
+            invalidate_guest_texture();
+            throw;
+        }
+    }
     void io_gamepad_nav(bool on) {
         auto &io=ImGui::GetIO();
         if(backend_gamepads_blocked){ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_AutoAll);backend_gamepads_blocked=false;}
@@ -3114,19 +3133,8 @@ void Platform::present_rgba(const void *pixels,int width,int height,int pitch) {
         impl->render();
         return;
     }
-    // Raw caller-owned pixels may change in place, so they never use the
-    // immutable-frame cache and invalidate any previous cache identity.
-    impl->uploaded_frame.reset();
-    if(!impl->texture||width!=impl->texture_width||height!=impl->texture_height) {
-        if(impl->texture)SDL_DestroyTexture(impl->texture);
-        impl->texture=SDL_CreateTexture(impl->renderer,SDL_PIXELFORMAT_RGBA32,SDL_TEXTUREACCESS_STREAMING,width,height);
-        if(!impl->texture)throw std::runtime_error(SDL_GetError());
-        impl->texture_width=width;impl->texture_height=height;
-        check(SDL_SetTextureScaleMode(impl->texture,(impl->settings.integer_scaling||impl->settings.scaling_filter=="nearest")?SDL_SCALEMODE_NEAREST:SDL_SCALEMODE_LINEAR),"scaling filter");
-    }
-    const auto processed=impl->effects.process(pixels,width,height,pitch,impl->settings);
-    check(SDL_UpdateTexture(impl->texture,nullptr,processed,impl->effects.output_pitch()),"frame upload");
-    ++impl->presentation_stats.texture_uploads;
+    // Raw pixels may change in place and rows may be padded. Always upload them.
+    impl->upload_sdl_image(pixels,width,height,pitch);
     impl->render();
 }
 void Platform::present_frame(const std::shared_ptr<const VideoFrame>& frame) {
@@ -3151,12 +3159,16 @@ void Platform::present_frame(const std::shared_ptr<const VideoFrame>& frame) {
     if(!frame||!frame->width||!frame->height||frame->width>16384||frame->height>16384||
        uint64_t(frame->width)*frame->height!=frame->rgba.size())
         throw std::runtime_error("invalid immutable guest framebuffer");
-    // Retain ownership, not just a pointer or sequence number: allocator reuse
-    // and equal sequence values from different producers cannot hide new pixels.
+    // Several arcade scanouts can carry the same picture in separate buffers.
+    // Compare every pixel before reusing the filtered texture across owners.
     if(frame!=impl->uploaded_frame||!impl->texture) {
-        present_rgba(frame->rgba.data(),int(frame->width),int(frame->height),int(frame->width*4));
+        if(!impl->texture||!impl->uploaded_frame||frame->width!=impl->uploaded_frame->width||
+           frame->height!=impl->uploaded_frame->height||frame->rgba!=impl->uploaded_frame->rgba)
+            impl->upload_sdl_image(frame->rgba.data(),int(frame->width),int(frame->height),int(frame->width*4));
+        // A menu Apply during render() must be able to invalidate this upload.
         impl->uploaded_frame=frame;
-    }else impl->render();
+    }
+    impl->render();
     impl->reveal_frame();
 }
 bool Platform::waiting_for_first_frame() const{return impl->wait_for_frame;}

@@ -2006,18 +2006,31 @@ static void code_characters_step(gdl::Machine &m,recomp_context *ctx,uint32_t pc
     }
 }
 // A refused translated block calls gdl_step_predecoded for every instruction.
-// Only these instruction addresses can change player state. Use low PC bits
-// so cached and uncached aliases always agree. Collisions are harmless since
-// each hook still checks its exact PC. Include new player hook sites here.
+// Filter ordinary play by exact PC. A low-12-bit match alone sent unrelated
+// instructions to step_hooked on every page. Fold in page bits to separate
+// the sites and ignore the cached/uncached alias bit in both the index and key.
 static constexpr unsigned player_hook_index(uint32_t pc) { return (pc >> 2) & 1023u; }
+static constexpr unsigned player_hook_slot(uint32_t pc) { return ((pc >> 2) ^ (pc >> 15)) & 1023u; }
 static constexpr auto player_hook_sites=[] {
     namespace C=gdl::code_characters;
     namespace H=gdl::cheats;
     namespace P=gdl::profile_play;
     namespace G=gdl::console;
     namespace E=gdl::enemy_contact;
-    std::array<uint8_t,1024> sites{};   // 1: something runs before the instruction, 2: only after it
-    for(uint32_t pc:{0x80019A74u,0x8006F820u})sites[player_hook_index(pc)]=2;   // step_hooked's analog movement
+    struct Sites {
+        std::array<uint32_t,1024> pc{};
+        // Keep the original restart checks when camera hooks or diagnostics
+        // force entry to step_hooked, including PCs sharing a page offset.
+        std::array<bool,1024> before{};
+    } sites;
+    auto add=[&](uint32_t pc,bool before){
+        auto &slot=sites.pc[player_hook_slot(pc)];
+        const uint32_t key=pc|0x20000000u; // zero is reserved for empty slots
+        if(slot&&slot!=key)throw "player_hook_slot collision: adjust the fold or table size";
+        slot=key;
+        if(before)sites.before[player_hook_index(pc)]=true;
+    };
+    for(uint32_t pc:{0x80019A74u,0x8006F820u})add(pc,false);   // step_hooked's analog movement
     for(uint32_t pc:{
         C::kChoiceClamp,C::kTurboTestA,C::kTurboTestB,C::kCompareChoice,C::kStoreCharacter,
         C::kPlayerLoadModel,C::kHudBtmbkSprintf,C::kStatsNameCall,C::kStatsNameReturn,C::kDrawStringTextDraw,
@@ -2033,7 +2046,7 @@ static constexpr auto player_hook_sites=[] {
         E::kCreatureAfterStopPc,E::kCritterStopZeroPc,E::kCritterAfterStopPc,
         0x800312F0u,0x800352E0u,0x800340D4u,0x800323CCu,0x800324C4u, // gdl_step_predecoded's own (hook_restarts)
         0x800288D0u // splitscreen.cpp kFoeNear: run twice, it takes its own answer for the camera's
-    })sites[player_hook_index(pc)]=1;
+    })add(pc,true);
     return sites;
 }();
 // An interrupt taken at a hooked instruction restarts that instruction after the handler, and its hook with it: a
@@ -2165,7 +2178,7 @@ void gdl_step(recomp_context *ctx,uint32_t pc,uint32_t raw) {
     gdl_step_predecoded(ctx,pc,raw,GDL_INSTRUCTION_METADATA(raw));
 }
 }
-// The instructions something of ours is tied to (player_hook_sites, collisions included), and every instruction
+// The instructions something of ours is tied to (player_hook_sites), and every instruction
 // while split screen or a companion's camera needs to see them all.
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
@@ -2183,7 +2196,7 @@ static void step_hooked(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t me
             (status&0x18u)?5u:(!ctx->pending_cycles&&(status&7u)==1u&&(uint32_t(ctx->cp0[13])&status&0xff00u))?6u:1u;
         ++m.refusal_reasons[reason];
     }
-    if(player_hook_sites[player_hook_index(pc)]&1u) {
+    if(player_hook_sites.before[player_hook_index(pc)]) {
         if(hook_restarts(m,ctx,pc)) {step_predecoded<false>(ctx,pc,raw,metadata);return;} // takes the interrupt
         player_instruction_hooks(m,ctx,pc,raw);
     }
@@ -2282,7 +2295,7 @@ extern "C" {
 void gdl_step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t metadata) {
     auto &m=machine(ctx);
     // One test for every feature that hooks instructions: nearly all have none.
-    if(__builtin_expect(player_hook_sites[player_hook_index(pc)]||m.refusal_stats||
+    if(__builtin_expect(player_hook_sites.pc[player_hook_slot(pc)]==(pc|0x20000000u)||m.refusal_stats||
                         (gdl_splitscreen|gdl_companion_camera|gdl_companion_sight)!=0,0)) {step_hooked(ctx,pc,raw,metadata);return;}
     if(!try_quiet_instruction_hook(m,ctx,pc,raw,metadata))step_predecoded<false>(ctx,pc,raw,metadata);
 }
